@@ -25,7 +25,7 @@ A composite action that packages `scripture` for GitHub Actions
 ## Interface
 
 Inputs: `command`, `version`, `github-token`, `anthropic-api-key`, `claude-version`,
-`retry`, `upload-transcripts`, `working-directory`. Outputs: `summary` (path to
+`retry`, `allow-large`, `upload-transcripts`, `working-directory`. Outputs: `summary` (path to
 `summary.json`).
 
 ## Acceptance criteria

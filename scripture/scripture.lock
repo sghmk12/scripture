@@ -2,3 +2,67 @@
 version = 1
 
 [entities]
+"action" = { digest = "1142f17a621a313807c550e06eadb6a8148b86cf", path = "action/README.md" }
+
+"cli" = { digest = "a51e91e4d795906361e53f635c15a478b7e854ca", path = "cli/README.md" }
+"cli/agent" = { digest = "87567a877431d5e15b36c74fd8a633095a6014ab", path = "cli/agent/README.md" }
+"cli/agent/claude-runner" = { digest = "03fb37a9667d75824dbae9e1775fb3979b6eba00", path = "cli/agent/claude-runner.md" }
+"cli/agent/command-runner" = { digest = "efce86a89e977c88a72b0b436bb1952774676e16", path = "cli/agent/command-runner.md" }
+"cli/agent/print-runner" = { digest = "9cc32051abe6fa7c8d74833935de7b6c7d5e1e9f", path = "cli/agent/print-runner.md" }
+"cli/agent/prompt" = { digest = "7b712cba3934f4c877fca9993e9b39fad643156a", path = "cli/agent/prompt.md" }
+"cli/commands" = { digest = "fdadcaa43ab414c1cc4b9c7654bcb1f4e90faee7", path = "cli/commands/README.md" }
+"cli/commands/apply" = { digest = "8203d7b90763a834e012e732d6395bb2e489f2ba", path = "cli/commands/apply.md" }
+"cli/commands/check" = { digest = "e9c88cb3d27ac483be5c2793b2843697c5c120a5", path = "cli/commands/check.md" }
+"cli/commands/diff" = { digest = "46d145c5d9c9273371bf012937bf257961892886", path = "cli/commands/diff.md" }
+"cli/commands/gui" = { digest = "0e969ee53d17503ae65296f0cb60c1a15f376e4a", path = "cli/commands/gui.md" }
+"cli/commands/init" = { digest = "e3cd58fbeadf5d769522b57d75fc22e0b2cbeed3", path = "cli/commands/init.md" }
+"cli/commands/inspect" = { digest = "cb72310580bbe1a154bbbc04bb1a53a7a70d690e", path = "cli/commands/inspect.md" }
+"cli/commands/lock" = { digest = "786b8c17e6f35e1cab6fdab3f294664118194b72", path = "cli/commands/lock.md" }
+"cli/commands/new" = { digest = "714d4df49778c743119d8fe5399bf1727a6e23b7", path = "cli/commands/new.md" }
+"cli/commands/plan" = { digest = "9b0a363f64db81e4d8d729c93a32657ff48879c2", path = "cli/commands/plan.md" }
+"cli/commands/publish" = { digest = "41db83c44853cd441a59fbb84e177ca41e37379b", path = "cli/commands/publish.md" }
+"cli/commands/reconcile" = { digest = "8fa988e9116ad7c5635658f79f50a6d67faa203a", path = "cli/commands/reconcile.md" }
+"cli/commands/status" = { digest = "80cb9e0825989c2c782fad20a97ebec48537bffe", path = "cli/commands/status.md" }
+"cli/decision" = { digest = "9514dfbfed6530ffd5f3ec7365340d909053aad3", path = "cli/decision.md" }
+"cli/environment" = { digest = "787aa394f01061c65df8f0c939b142d71ac2ab74", path = "cli/environment.md" }
+"cli/forge" = { digest = "457d8183b1ee29620429f429b1ac55360a71e8dc", path = "cli/forge/README.md" }
+"cli/forge/github" = { digest = "96ec0c77acce08d7fb95fdf18552053907b52528", path = "cli/forge/github.md" }
+"cli/guard" = { digest = "c7aa407ade4a904ebab18240081dbb8c31b3603a", path = "cli/guard.md" }
+"cli/process" = { digest = "a8f202f2d4281b01f29c438f9816035ee1a5d17c", path = "cli/process.md" }
+"cli/publisher" = { digest = "689172faad2e7c913552bf2f4203375dcad2c703", path = "cli/publisher.md" }
+"cli/run-dir" = { digest = "02d34de7ac8614410d3ac7deeb803cacb1807914", path = "cli/run-dir.md" }
+"cli/sanitizer" = { digest = "44d4e3328c890889bc49d4d07f0432b05be292cf", path = "cli/sanitizer.md" }
+"cli/verifier" = { digest = "7c4238db17af2a73131be7d8c87c3efb56c2d7d7", path = "cli/verifier.md" }
+
+"core" = { digest = "560fe6d7b14d014596cde3374453873f42912fc6", path = "core/README.md" }
+"core/blob-hash" = { digest = "c21c822321b010b69cf7b493d9223ed9e9791df1", path = "core/blob-hash.md" }
+"core/change-plan" = { digest = "9e62f6a5088fa1e65cca1297b486228a1deeb642", path = "core/change-plan.md" }
+"core/config" = { digest = "11dbe6b287eb398567db98be5055fdc3924ed277", path = "core/config.md" }
+"core/diagnostic" = { digest = "3b3009d24f343304c35b29e706b15b3d4d632242", path = "core/diagnostic.md" }
+"core/differ" = { digest = "f893dcdf7a80221cbed34a668fca8a4adb7cfa76", path = "core/differ.md" }
+"core/entity" = { digest = "5425ffad27ab62d231b9186910be369baed6f802", path = "core/entity.md" }
+"core/git" = { digest = "3216caa6f58bf5f52d063d73705ccfc548ffa72f", path = "core/git.md" }
+"core/graph" = { digest = "6675b490a14558c03b43d71013b8b534d4849fbb", path = "core/graph.md" }
+"core/link-resolver" = { digest = "3489fb73c6d1eaa630be31378f3b90ce7456a2ef", path = "core/link-resolver.md" }
+"core/lockfile" = { digest = "733293d76162addca41b87b63cfad69789a61c68", path = "core/lockfile.md" }
+"core/parser" = { digest = "b5035a43086026c871494a6ad9bdc51f1d5a1697", path = "core/parser.md" }
+"core/status" = { digest = "ad6e05849b4ca05101bbdd32bcd9e6617a3e21cb", path = "core/status.md" }
+"core/validator" = { digest = "fc6db145ae419198d9323c165b5051d9a00ba446", path = "core/validator.md" }
+"core/workspace" = { digest = "1f9426dad61ec78e625216965b1207c87e106bd8", path = "core/workspace.md" }
+
+"desktop" = { digest = "e109fee741cc66c22fe66f6295b775ff34ede2b6", path = "desktop/README.md" }
+"desktop/app-state" = { digest = "a3bf94dca5b81defc0e56cdc2472e483693ec997", path = "desktop/app-state.md" }
+"desktop/changes-view" = { digest = "04f55c1cc13b980e3e9704060ccd25b6b17d521a", path = "desktop/changes-view.md" }
+"desktop/diagnostics-panel" = { digest = "45a4b870d8b433606c81641727658b3c1f632f79", path = "desktop/diagnostics-panel.md" }
+"desktop/entity-view" = { digest = "ed359b701af9be70179fc5adbecee7d197706e1c", path = "desktop/entity-view.md" }
+"desktop/graph-view" = { digest = "49f42c4041e9952506d90facd18c2e32ce74ff16", path = "desktop/graph-view.md" }
+"desktop/navigator" = { digest = "69ed413bb313bd54426257b4782c5a84c5b75fd8", path = "desktop/navigator.md" }
+"desktop/quick-open" = { digest = "f09f403fd28f51ae7409ba39051afa308bcfb9fb", path = "desktop/quick-open.md" }
+"desktop/sidebar" = { digest = "129ba95c6602e919fc4958eaae7e64588e1e6398", path = "desktop/sidebar.md" }
+"desktop/ux" = { digest = "1aeca7a7248a59b32b7662e4b4a25bcdf025f777", path = "desktop/ux.md" }
+"desktop/watcher" = { digest = "a80d141685341df45e491c12eac51ffa8fc20b07", path = "desktop/watcher.md" }
+
+"examples" = { digest = "2462129aedebf6abadb82f8b3ce3dc1f7dfad760", path = "examples.md" }
+"root" = { digest = "133cabb9be11dc6920ee05c9bafab303236b313a", path = "README.md" }
+"spec-format" = { digest = "047c3762b6d0c2d304c624e1fc311007a0bce577", path = "spec-format.md" }
+"sync-model" = { digest = "308a1a249b25385949263ee57f90e5f62e4f6d7d", path = "sync-model.md" }
