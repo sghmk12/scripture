@@ -58,16 +58,18 @@ pub fn run(
         } else {
             ("sh", vec!["-c".into(), cmd.into()])
         };
-        let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        let mut push = |l: &str, log: &mut dyn Write| {
+        // Lines stream straight into the log and a bounded tail, in arrival order;
+        // nothing else is kept, so a chatty command can't exhaust memory.
+        let sink = std::cell::RefCell::new((&mut *log, std::collections::VecDeque::new()));
+        let push = |l: &str| {
+            let mut s = sink.borrow_mut();
+            let (log, tail) = &mut *s;
             let _ = writeln!(log, "{l}");
             if tail.len() == TAIL_LINES {
                 tail.pop_front();
             }
             tail.push_back(l.to_string());
         };
-        let mut buf_out: Vec<String> = Vec::new();
-        let mut buf_err: Vec<String> = Vec::new();
         let r = process::run(
             Spawn {
                 program: OsStr::new(program),
@@ -77,12 +79,10 @@ pub fn run(
                 stdin: None,
                 timeout,
             },
-            &mut |l| buf_out.push(l.to_string()),
-            &mut |l| buf_err.push(l.to_string()),
+            &mut |l| push(l),
+            &mut |l| push(l),
         );
-        for l in buf_out.iter().chain(buf_err.iter()) {
-            push(l, log);
-        }
+        let (_, tail) = sink.into_inner();
         let result = match r {
             Ok(r) => CommandResult {
                 command: cmd.clone(),

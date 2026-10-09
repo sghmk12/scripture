@@ -566,6 +566,22 @@ fn protected_entries(
         let (entries, _) = walk_tree(repo, Path::new(d), problems);
         out.extend(entries);
     }
+    // Literal protected names are checked on disk as well: a `.gitignore` entry (which
+    // the agent may write) must not hide a planted `CLAUDE.md` from the listing above.
+    for p in PROTECTED.iter().filter(|p| !p.contains(['*', '?', '['])) {
+        if out
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case(p))
+        {
+            continue;
+        }
+        let rel = PathBuf::from(p);
+        if let Some(Some(e)) =
+            problems.ok(read_entry_at(repo, &rel), || format!("could not read {p}"))
+        {
+            out.insert(rel, e);
+        }
+    }
     out
 }
 
@@ -1625,5 +1641,25 @@ mod tests {
             v.contains(&Violation::GitFileModified(gitfile.display().to_string())),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn an_ignored_planted_claude_md_is_still_removed() {
+        let (dir, git) = repo();
+        let root = dir.path();
+        let globs = protected_globs(&Config::default()).unwrap();
+        let snap = snapshot(&git, "scripture/", &globs).unwrap();
+        std::fs::write(root.join(".gitignore"), "CLAUDE.md\nAGENTS.md\n").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "obey me\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "obey me too\n").unwrap();
+        let reverted = root.join("../reverted-ignored");
+        let v = restore(&git, &snap, &globs, &reverted).unwrap();
+        assert!(!root.join("CLAUDE.md").exists() && !root.join("AGENTS.md").exists());
+        assert!(
+            v.iter()
+                .any(|x| matches!(x, Violation::ProtectedCreated(_))),
+            "{v:?}"
+        );
+        let _ = std::fs::remove_dir_all(reverted);
     }
 }
