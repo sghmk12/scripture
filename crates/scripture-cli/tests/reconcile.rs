@@ -48,6 +48,84 @@ impl Ci {
         self.repo.git(&["push", "-q", "origin", "main"]);
     }
 
+    fn set_config(&self, extra: &str) {
+        let path = "scripture/scripture.toml";
+        let cfg = format!("{}\n{extra}\n", self.repo.read(path).trim_end());
+        self.push_spec(path, &cfg, "config");
+    }
+
+    /// Marks PR `number` closed (merged or not) at `head_sha`, as GitHub would.
+    fn close_pr(&self, number: u64, merged: bool, head_sha: &str) {
+        let mut st = self.state();
+        for pr in st["prs"].as_array_mut().unwrap() {
+            if pr["number"] == number {
+                pr["open"] = Value::Bool(false);
+                pr["merged"] = Value::Bool(merged);
+                pr["closed_at"] = Value::String("2026-10-09T00:00:00Z".into());
+                pr["head_sha"] = Value::String(head_sha.into());
+            }
+        }
+        std::fs::write(&self.forge, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    fn implement(&self) -> std::path::PathBuf {
+        let plan_dir = self.repo.home.path().join("plan");
+        let _ = std::fs::remove_dir_all(&plan_dir);
+        let out = self.run(&[
+            "reconcile",
+            "--phase",
+            "implement",
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        plan_dir
+    }
+
+    fn plan(&self, dir: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap()
+    }
+
+    fn write_plan(&self, dir: &std::path::Path, plan: &Value) {
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(plan).unwrap()).unwrap();
+    }
+
+    /// Rewrites the carrier of the plan's first group (a hostile implement job).
+    fn tamper_carrier(&self, dir: &std::path::Path, edit: impl Fn(&std::path::Path)) {
+        let mut plan = self.plan(dir);
+        let carrier = plan["groups"][0]["carrier"].as_str().unwrap().to_string();
+        let group = plan["groups"][0]["group"].as_str().unwrap().to_string();
+        let wt = self
+            .repo
+            .home
+            .path()
+            .join(format!("evil-wt-{}", self.writes()));
+        self.repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            &carrier,
+        ]);
+        // `edit` stages what it wants (plumbing works on case-insensitive file systems).
+        edit(&wt);
+        git_in(&wt, &["commit", "-q", "-m", "evil"]);
+        let evil = git_in(&wt, &["rev-parse", "HEAD"]);
+        let r = format!("refs/scripture/carrier/{group}");
+        self.repo.git(&["update-ref", &r, &evil]);
+        plan["groups"][0]["carrier"] = Value::String(evil);
+        self.write_plan(dir, &plan);
+        let base = plan["groups"][0]["base_sha"].as_str().unwrap().to_string();
+        self.repo.git(&[
+            "bundle",
+            "create",
+            dir.join("bundle.git").to_str().unwrap(),
+            &r,
+            &format!("^{base}"),
+        ]);
+    }
+
     fn remote_branch(&self, b: &str) -> Option<String> {
         let out = std::process::Command::new("git")
             .args(["ls-remote", "origin", &format!("refs/heads/{b}")])
@@ -362,4 +440,236 @@ fn shallow_clones_are_refused() {
         .unwrap();
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("fetch-depth: 0"));
+}
+
+/// An agent that leaks the model key into the code it writes.
+const LEAKY_AGENT: &str = r#"
+report="$1"
+mkdir -p src
+echo "key = $ANTHROPIC_API_KEY" > src/config.txt
+printf '{"summary":"done","entities":{}}' > "$report"
+"#;
+
+#[test]
+fn a_credential_in_agent_output_is_never_exported() {
+    let ci = Ci::new(LEAKY_AGENT);
+    ci.push_spec(
+        "scripture/core/parser.md",
+        &spec_entity("utility", "Parser", "Parses things."),
+        "spec",
+    );
+    let out = ci.repo.scripture_env(
+        &["reconcile"],
+        &[
+            ("SCRIPTURE_FORGE", &format!("fake:{}", ci.forge.display())),
+            ("ANTHROPIC_API_KEY", "sk-ant-test-0123456789abcdef"),
+        ],
+    );
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let tip = ci
+        .remote_branch("scripture/sync/core")
+        .expect("failure memory");
+    let base = ci.repo.git(&["rev-parse", "main"]);
+    assert_eq!(
+        ci.repo.git(&["rev-parse", &format!("{tip}^{{tree}}")]),
+        ci.repo.git(&["rev-parse", &format!("{base}^{{tree}}")]),
+        "nothing from the leaky attempt was pushed"
+    );
+    let st = ci.state();
+    let body = st["prs"][0]["body"].as_str().unwrap();
+    assert!(body.contains("credential value"), "{body}");
+    assert!(!st.to_string().contains("sk-ant-test-0123456789abcdef"));
+}
+
+#[test]
+fn a_squash_merged_branch_with_human_commits_does_not_block_the_group() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "## Responsibilities\n- Bill."),
+        "v1",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    // A reviewer fixes the bot branch (as W12 suggests), then squash-merges it; the
+    // branch is not deleted.
+    ci.repo.git(&["fetch", "-q", "origin"]);
+    ci.repo.git(&[
+        "checkout",
+        "-q",
+        "-B",
+        "review",
+        "origin/scripture/sync/billing",
+    ]);
+    ci.repo.write("src/billing_invoice.txt", "reviewer fix\n");
+    ci.repo.commit_all("reviewer fix");
+    ci.repo
+        .git(&["push", "-q", "origin", "review:scripture/sync/billing"]);
+    let human_tip = ci.repo.git(&["rev-parse", "HEAD"]);
+    ci.repo.git(&["checkout", "-q", "main"]);
+    ci.repo.git(&["merge", "-q", "--squash", "review"]);
+    ci.repo
+        .git(&["commit", "-q", "-m", "Implement billing (#1)"]);
+    ci.repo.git(&["push", "-q", "origin", "main"]);
+    ci.close_pr(1, true, &human_tip);
+
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "## Responsibilities\n- Bill weekly."),
+        "v2",
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let tip = ci.remote_branch("scripture/sync/billing").unwrap();
+    assert_ne!(tip, human_tip, "the consumed branch was regenerated");
+    let prs = ci.state()["prs"].as_array().unwrap().clone();
+    assert_eq!(prs.len(), 2, "a new PR for the new spec state");
+    assert!(prs[1]["open"].as_bool().unwrap());
+}
+
+#[test]
+fn a_group_that_died_mid_run_gets_failure_memory_not_a_rerun() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/core/parser.md",
+        &spec_entity("utility", "Parser", "Parses things."),
+        "spec",
+    );
+    let dir = ci.implement();
+    // The job was killed after starting the group: `started`, but no entry.
+    let mut plan = ci.plan(&dir);
+    assert_eq!(plan["started"][0]["group"], "core");
+    plan["groups"] = Value::Array(Vec::new());
+    ci.write_plan(&dir, &plan);
+    let out = ci.run(&["publish", dir.to_str().unwrap()]);
+    assert_eq!(code(&out), 3, "{}\n{}", stdout(&out), stderr(&out));
+    let st = ci.state();
+    let pr = &st["prs"][0];
+    assert!(
+        pr["body"]
+            .as_str()
+            .unwrap()
+            .contains("stopped before it finished")
+    );
+    assert!(
+        pr["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "scripture:failed")
+    );
+    // The next run sees failure memory and doesn't pay for the agent again.
+    let writes = ci.writes();
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(ci.writes(), writes, "{}", stderr(&out));
+}
+
+#[test]
+fn bot_login_is_resolved_strictly_from_the_base_config() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.set_config("[github]\nbot_login = \"my-app[bot]\"");
+    ci.push_spec("scripture/a.md", &spec_entity("utility", "A", "a"), "spec");
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let tip = ci.remote_branch("scripture/sync/root").unwrap();
+    assert_eq!(
+        ci.repo.git(&["log", "-1", "--format=%an <%ae>", &tip]),
+        "my-app[bot] <4242+my-app[bot]@users.noreply.github.com>"
+    );
+    ci.set_config("bot_login = \"missing[bot]\"");
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("missing[bot]"), "{}", stderr(&out));
+}
+
+#[test]
+fn hostile_plans_are_rejected_without_blocking_other_groups() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/core/parser.md",
+        &spec_entity("utility", "Parser", "Parses things."),
+        "spec",
+    );
+    // A case variant of the lock is a spec edit, not the lock.
+    let dir = ci.implement();
+    ci.tamper_carrier(&dir, |wt| {
+        let blob = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(wt)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write as _;
+                c.stdin.take().unwrap().write_all(b"forged\n")?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        let sha = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+        git_in(
+            wt,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{sha},scripture/SCRIPTURE.LOCK"),
+            ],
+        );
+    });
+    let out = ci.run(&["publish", dir.to_str().unwrap()]);
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the carrier modifies the spec"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `printed` is never published as a state; plan-only group names are ignored.
+    ci.push_spec(
+        "scripture/core/parser.md",
+        &spec_entity("utility", "Parser", "Parses things, faster."),
+        "spec v2",
+    );
+    let dir = ci.implement();
+    let mut plan = ci.plan(&dir);
+    plan["groups"][0]["report"]["outcome"] = Value::String("printed".into());
+    let mut ghost = plan["groups"][0].clone();
+    ghost["group"] = Value::String("ghost".into());
+    plan["groups"].as_array_mut().unwrap().push(ghost);
+    ci.write_plan(&dir, &plan);
+    let out = ci.run(&["publish", dir.to_str().unwrap()]);
+    let err = stderr(&out);
+    assert!(err.contains("print runner implements nothing"), "{err}");
+    assert!(err.contains("didn't observe"), "{err}");
+    assert!(ci.remote_branch("scripture/sync/ghost").is_none());
+
+    // A plan that isn't JSON degrades to "no carriers" and exits non-zero.
+    std::fs::write(dir.join("plan.json"), "{{{").unwrap();
+    let out = ci.run(&["publish", dir.to_str().unwrap()]);
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    assert!(stderr(&out).contains("plan.json is unusable"));
+}
+
+#[test]
+fn pending_work_that_stays_untracked_fails_publish() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.set_config("[github]\nmax_groups_per_run = 0");
+    ci.repo.write(
+        "scripture/core/parser.md",
+        &spec_entity("utility", "Parser", "Parses things."),
+    );
+    ci.repo.git(&["add", "-A"]);
+    let old = "2026-01-01T00:00:00Z";
+    let status = std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "old spec"])
+        .current_dir(ci.repo.path())
+        .env("GIT_AUTHOR_DATE", old)
+        .env("GIT_COMMITTER_DATE", old)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ci.repo.git(&["push", "-q", "origin", "main"]);
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("sync model I9"), "{}", stderr(&out));
 }

@@ -73,6 +73,7 @@ Shell scripts under `crates/scripture-cli/tests/agents/`:
 | I6 | human-commit scenarios, archive scenario |
 | I7 | golden prompts identical on the Linux, macOS and Windows CI legs (CRLF + BOM + NFD fixtures) |
 | I8 | sidecar test |
+| I9 | `hold_always_has_a_pr_to_carry_it` (decision table, exhaustive), `pending_work_that_stays_untracked_fails_publish`, `a_group_that_died_mid_run_gets_failure_memory_not_a_rerun`, `a_squash_merged_branch_with_human_commits_does_not_block_the_group` |
 
 ## 5. CI gates (this repository)
 

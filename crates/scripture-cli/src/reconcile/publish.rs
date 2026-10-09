@@ -15,17 +15,38 @@ use super::decide::{
 };
 use super::marker::{self, Marker};
 use super::observe::{BaseState, archive_name, branch_groups, fetch, observe};
-use super::plan_file::{CARRIER_REF, INCOMING_REF, PlanFile, PlanGroup};
+use super::plan_file::{BUNDLE_FILE, CARRIER_REF, INCOMING_REF, PLAN_FILE, PlanFile, PlanGroup};
 use super::{Row, bot_identity, print_table, temp_root};
 use crate::cli::PublishArgs;
 use crate::ctx::Ctx;
-use crate::exit::{AGENT, FORGE, OK, USAGE, VERIFY, WithCode, fail};
-use crate::forge::{Forge, NewPullRequest, forge_from_env};
+use crate::exit::{AGENT, FORGE, OK, PROBLEMS, USAGE, VERIFY, WithCode, fail};
+use crate::forge::{Forge, NewPullRequest, Scanning, forge_from_env};
 use crate::guard;
-use crate::sanitize::contains_secret;
+use crate::sanitize::{contains_secret, tree_leak};
 use crate::transaction::{Outcome, RunReport};
 
 pub const MAX_CHANGED_FILES: usize = 5000;
+
+/// What the implement phase handed over.
+pub struct Input<'a> {
+    pub plan: &'a PlanFile,
+    /// An implement phase ran for this publish (a plan directory existed, or all-in-one).
+    pub implement_ran: bool,
+    /// Carriers come from an imported bundle (`refs/scripture/incoming/*`).
+    pub from_bundle: bool,
+    /// Groups with plan entries whose carriers couldn't be imported.
+    pub unimportable: BTreeSet<String>,
+}
+
+/// A warning or error that should stand out in CI logs.
+pub fn annotate(level: &str, message: &str) {
+    let one_line = message.replace(['\r', '\n'], " ");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        anstream::eprintln!("::{level}::{one_line}");
+    } else {
+        anstream::eprintln!("{level}: {one_line}");
+    }
+}
 
 pub fn run_command(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<u8> {
     let local = ctx.load()?;
@@ -38,17 +59,47 @@ pub fn run_command(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<u8> {
         cfg.github.base.clone()
     };
     let dir = args.dir.clone().unwrap_or_else(super::default_out);
-    let plan = if dir.join(super::plan_file::PLAN_FILE).exists() {
-        PlanFile::load(&dir).code(USAGE)?
-    } else {
-        PlanFile {
-            schema: super::plan_file::SCHEMA.into(),
-            groups: Vec::new(),
+    // The artefacts are untrusted. A bad one degrades to "no carriers", never to a
+    // publish that can't close, hold or clean up other groups (sync model §8.5).
+    let mut problems = Vec::new();
+    let implement_ran = dir.join(PLAN_FILE).exists();
+    let mut plan = if implement_ran {
+        match PlanFile::load(&dir) {
+            Ok((plan, warnings)) => {
+                for w in warnings {
+                    annotate("warning", &format!("plan.json: {w}"));
+                }
+                plan
+            }
+            Err(e) => {
+                problems.push(format!(
+                    "plan.json is unusable ({e:#}); publishing without it"
+                ));
+                PlanFile::new()
+            }
         }
+    } else {
+        PlanFile::new()
     };
-    let bundle = dir.join(super::plan_file::BUNDLE_FILE);
-    if bundle.exists() && !plan.groups.is_empty() {
-        import_bundle(&git, &bundle, cfg.github.max_diff_bytes).code(USAGE)?;
+    let from_bundle = !plan.groups.is_empty();
+    let mut unimportable = BTreeSet::new();
+    if from_bundle {
+        let bundle = dir.join(BUNDLE_FILE);
+        let imported = if bundle.exists() {
+            import_bundle(&git, &bundle, cfg.github.max_diff_bytes)
+        } else {
+            Err(anyhow::anyhow!("bundle.git is missing"))
+        };
+        if let Err(e) = imported {
+            problems.push(format!(
+                "the carrier bundle can't be imported ({e:#}); its groups are skipped"
+            ));
+            unimportable = plan.groups.iter().map(|g| g.group.clone()).collect();
+            plan.groups.clear();
+        }
+    }
+    for p in &problems {
+        annotate("error", p);
     }
     let retry: BTreeSet<String> = args
         .retry
@@ -56,18 +107,26 @@ pub fn run_command(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<u8> {
         .filter(|r| !r.is_empty())
         .cloned()
         .collect();
-    let from_bundle = bundle.exists() && !plan.groups.is_empty();
-    publish(
+    let code = publish(
         ctx,
         &git,
         forge.as_ref(),
-        &plan,
+        &Input {
+            plan: &plan,
+            implement_ran,
+            from_bundle,
+            unimportable,
+        },
         &args.remote,
         &base,
         &retry,
         args.dry_run,
-        from_bundle,
-    )
+    )?;
+    Ok(if problems.is_empty() {
+        code
+    } else {
+        code.max(FORGE)
+    })
 }
 
 /// Imports carriers from an untrusted bundle into `refs/scripture/incoming/*`.
@@ -81,7 +140,8 @@ fn import_bundle(git: &Git, bundle: &std::path::Path, max_bytes: u64) -> anyhow:
     let path = bundle.display().to_string();
     git.run(&["bundle", "verify", "--quiet", &path])
         .context("bundle verification failed")?;
-    let refspec = format!("{CARRIER_REF}*:{INCOMING_REF}*");
+    // Forced: incoming refs are Scripture's own staging area, replaced on every import.
+    let refspec = format!("+{CARRIER_REF}*:{INCOMING_REF}*");
     git.run(&[
         "-c",
         "transfer.fsckObjects=true",
@@ -210,6 +270,9 @@ pub fn validate_carrier(
     let mut regular_changed: BTreeSet<String> = BTreeSet::new();
     let mut code_changed = false;
     for ch in &diff {
+        if ch.path.contains('\u{FFFD}') {
+            return Err(format!("{} is not valid UTF-8", ch.path));
+        }
         if ch.path.len() > 1024 || ch.path.split('/').count() > 64 {
             return Err(format!("path too long or too deep: {}", ch.path));
         }
@@ -222,7 +285,8 @@ pub fn validate_carrier(
         if ch.new_mode == "120000" || ch.new_mode == "160000" {
             return Err(format!("{} would become a symlink or gitlink", ch.path));
         }
-        if guard::in_prefix(&ch.path, &spec_prefix) && !ch.path.eq_ignore_ascii_case(&lock_path) {
+        // Only the exact lock path is exempt; a case variant of it is a spec edit.
+        if guard::in_prefix(&ch.path, &spec_prefix) && ch.path != lock_path {
             return Err(format!("the carrier modifies the spec ({})", ch.path));
         }
         if globs.is_match(&ch.path) {
@@ -339,6 +403,20 @@ pub fn validate_carrier(
             ));
         }
     }
+    // Renames are atomic (sync model §8.6): both entries untouched, or the new id
+    // recorded and the old one gone.
+    for c in &changes {
+        if let ChangeKind::Renamed { from } = &c.kind {
+            let (from, to) = (from.as_str(), c.id.as_str());
+            let untouched = l0.get(from) == l1.get(from) && l0.get(to) == l1.get(to);
+            let done = l1.get(from).is_none() && l1.get(to).is_some();
+            if !untouched && !done {
+                return Err(format!(
+                    "the lock records the rename {from} → {to} only partially"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -377,17 +455,25 @@ fn comment_once(forge: &dyn Forge, number: u64, key: &str, text: &str) -> anyhow
     forge.comment(number, &format!("{text}\n\n{marker}"))
 }
 
+/// How a group ended up after publish (sync model I9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tracked {
+    /// An open PR, held PR, failure or rejection memory, or nothing pending.
+    Yes,
+    /// Not converged this run (skipped, deferred, failed).
+    No,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn publish(
     ctx: &Ctx,
     git: &Git,
     forge: &dyn Forge,
-    plan: &PlanFile,
+    input: &Input<'_>,
     remote: &str,
     base: &str,
     retry: &BTreeSet<String>,
     dry_run: bool,
-    from_bundle: bool,
 ) -> anyhow::Result<u8> {
     let tmp = temp_root();
     std::fs::create_dir_all(tmp.join("empty-hooks"))?;
@@ -404,14 +490,29 @@ pub fn publish(
     let spec_prefix = local.ws.roots.spec_prefix.clone();
     let base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "publish-base")?;
     let cfg = base_state.config().clone();
-    let (bot_name, bot_email) = bot_identity(&cfg, forge);
+    // Every write goes through the scanner: titles, bodies and comments carrying a
+    // credential (the forge's own, or one this process holds) are refused.
+    let forge = Scanning::new(forge, crate::env::secret_values(&cfg.agent));
+    let forge = &forge;
+    let (bot_name, bot_email) = bot_identity(&cfg, forge)?;
     let identity = (bot_name.as_str(), bot_email.as_str());
+    let plan = input.plan;
 
+    // Only groups publish observed itself: plan-supplied names can't steer it.
     let mut groups: BTreeSet<String> = base_state.groups();
     groups.extend(branch_groups(&git, remote, &prefix)?.into_keys());
-    groups.extend(plan.groups.iter().map(|g| g.group.clone()));
     let mut rows = Vec::new();
     let mut worst = OK;
+    for g in plan.groups.iter().map(|g| &g.group) {
+        if !groups.contains(g) {
+            rows.push(Row {
+                group: g.clone(),
+                decision: "ignored".into(),
+                detail: "the plan names a group publish didn't observe".into(),
+            });
+        }
+    }
+    let mut untracked: Vec<String> = Vec::new();
     for g in &groups {
         // `retry` comes from the publisher's own (trusted) input, never from the plan.
         let (o, _) = observe(
@@ -435,19 +536,20 @@ pub fn publish(
             });
             continue;
         }
-        let result: anyhow::Result<(String, u8)> = (|| -> anyhow::Result<(String, u8)> {
-            match &decision {
-                Decision::Nothing(_) => Ok((String::new(), OK)),
-                Decision::Refresh => {
-                    if let Some(pr) = &o.open_pr
-                        && pr.labels.iter().any(|l| l == LABEL_ATTENTION)
-                    {
-                        forge.remove_label(pr.number, LABEL_ATTENTION)?;
+        let result: anyhow::Result<(String, u8, Tracked)> =
+            (|| -> anyhow::Result<(String, u8, Tracked)> {
+                match &decision {
+                    Decision::Nothing(_) => Ok((String::new(), OK, Tracked::Yes)),
+                    Decision::Refresh => {
+                        if let Some(pr) = &o.open_pr
+                            && pr.labels.iter().any(|l| l == LABEL_ATTENTION)
+                        {
+                            forge.remove_label(pr.number, LABEL_ATTENTION)?;
+                        }
+                        Ok((String::new(), OK, Tracked::Yes))
                     }
-                    Ok((String::new(), OK))
-                }
-                Decision::Hold(reason) => {
-                    if let Some(pr) = &o.open_pr {
+                    Decision::Hold(reason) => {
+                        let pr = o.open_pr.as_ref().expect("decide holds only with a PR");
                         if !pr.labels.iter().any(|l| l == LABEL_ATTENTION) {
                             forge.add_labels(pr.number, &[LABEL_ATTENTION.to_string()])?;
                         }
@@ -464,92 +566,129 @@ pub fn publish(
                                 "Scripture is holding this PR: {reason}. Resolve it, or add the `{LABEL_REGENERATE}` label to hand the branch back (human commits are archived first)."
                             ),
                         )?;
+                        Ok((reason.clone(), OK, Tracked::Yes))
                     }
-                    Ok((reason.clone(), OK))
-                }
-                Decision::Close => {
-                    let pr = o.open_pr.as_ref().expect("close needs a PR");
-                    let mut m = marker::from_body(&pr.body).unwrap_or(Marker {
-                        v: 1,
-                        group: g.clone(),
-                        desired: BTreeMap::new(),
-                        outcome: "implemented".into(),
-                        regenerations: 0,
-                        attempted_at: crate::rundir::rfc3339_now(),
-                        closed_by: None,
-                    });
-                    m.closed_by = Some("scripture".into());
-                    let body = format!(
-                        "{}\n\n{}",
-                        pr.body
-                            .rsplit_once("<!-- scripture:state ")
-                            .map(|(h, _)| h)
-                            .unwrap_or(&pr.body)
-                            .trim_end(),
-                        m.body()
-                    );
-                    forge.update_pr(pr.number, None, Some(&body), true)?;
-                    forge.comment(
-                        pr.number,
-                        &format!("Superseded: nothing is pending for `{g}` on `{base}` any more."),
-                    )?;
-                    if let Some(tip) = &o.branch_tip
-                        && !o.human
-                    {
-                        delete_branch(&git, forge, remote, &branch, tip, &prefix)?;
+                    Decision::Close => {
+                        let pr = o.open_pr.as_ref().expect("close needs a PR");
+                        let mut m = marker::from_body(&pr.body)
+                            .filter(|m| &m.group == g)
+                            .unwrap_or(Marker {
+                                v: 1,
+                                group: g.clone(),
+                                desired: BTreeMap::new(),
+                                outcome: "implemented".into(),
+                                regenerations: 0,
+                                attempted_at: crate::rundir::rfc3339_now(),
+                                closed_by: None,
+                            });
+                        m.closed_by = Some("scripture".into());
+                        let body = format!(
+                            "{}\n\n{}",
+                            pr.body
+                                .rsplit_once("<!-- scripture:state ")
+                                .map(|(h, _)| h)
+                                .unwrap_or(&pr.body)
+                                .trim_end(),
+                            m.body()
+                        );
+                        forge.update_pr(pr.number, None, Some(&body), true)?;
+                        forge.comment(
+                            pr.number,
+                            &format!(
+                                "Superseded: nothing is pending for `{g}` on `{base}` any more."
+                            ),
+                        )?;
+                        if let Some(tip) = &o.branch_tip
+                            && !o.human
+                        {
+                            delete_branch(&git, forge, remote, &branch, tip, &prefix)?;
+                        }
+                        Ok((format!("closed #{}", pr.number), OK, Tracked::Yes))
                     }
-                    Ok((format!("closed #{}", pr.number), OK))
+                    Decision::DeleteBranch => {
+                        delete_branch(
+                            &git,
+                            forge,
+                            remote,
+                            &branch,
+                            o.branch_tip.as_deref().unwrap_or_default(),
+                            &prefix,
+                        )?;
+                        Ok(("deleted".into(), OK, Tracked::Yes))
+                    }
+                    Decision::OpenPr => {
+                        let m = o.marker.clone().expect("open needs a marker");
+                        let pr = forge.create_pr(&NewPullRequest {
+                            title: title(g, m.desired.len(), Outcome::Implemented),
+                            head: branch.clone(),
+                            base: base.to_string(),
+                            body: body::render_recovered(g, &m),
+                        })?;
+                        forge.add_labels(pr.number, &cfg.github.labels)?;
+                        Ok((format!("opened #{}", pr.number), OK, Tracked::Yes))
+                    }
+                    Decision::Regenerate { cause, archive } => {
+                        let source = if input.unimportable.contains(g) {
+                            return Ok((
+                                "FAILED: the plan's carrier for this group couldn't be imported"
+                                    .into(),
+                                FORGE,
+                                Tracked::No,
+                            ));
+                        } else if let Some(entry) = plan.entry(g) {
+                            Source::Carrier(entry)
+                        } else if plan
+                            .started(g)
+                            .is_some_and(|s| s.base_sha == base_state.sha)
+                        {
+                            Source::Unfinished
+                        } else if let Some(d) = plan.deferred(g) {
+                            return Ok((format!("deferred: {}", d.reason), OK, Tracked::No));
+                        } else if input.implement_ran
+                            && plan.base_sha.as_deref() == Some(base_state.sha.as_str())
+                        {
+                            annotate(
+                                "warning",
+                                &format!(
+                                    "implement and publish decided differently for `{g}` at the same base (did its PR change between the jobs?); picked up next run"
+                                ),
+                            );
+                            return Ok((
+                                "skipped: implement didn't attempt this group".into(),
+                                OK,
+                                Tracked::No,
+                            ));
+                        } else {
+                            return Ok((
+                                "skipped: no carrier in the plan (picked up next run)".into(),
+                                OK,
+                                Tracked::No,
+                            ));
+                        };
+                        regenerate(
+                            &git,
+                            forge,
+                            remote,
+                            base,
+                            &prefix,
+                            &base_state,
+                            &o,
+                            source,
+                            *cause,
+                            *archive,
+                            identity,
+                            &tmp,
+                            input.from_bundle,
+                        )
+                    }
                 }
-                Decision::DeleteBranch => {
-                    delete_branch(
-                        &git,
-                        forge,
-                        remote,
-                        &branch,
-                        o.branch_tip.as_deref().unwrap_or_default(),
-                        &prefix,
-                    )?;
-                    Ok(("deleted".into(), OK))
-                }
-                Decision::OpenPr => {
-                    let m = o.marker.clone().expect("open needs a marker");
-                    let pr = forge.create_pr(&NewPullRequest {
-                        title: title(g, m.desired.len(), Outcome::Implemented),
-                        head: branch.clone(),
-                        base: base.to_string(),
-                        body: body::render_recovered(g, &m),
-                    })?;
-                    forge.add_labels(pr.number, &cfg.github.labels)?;
-                    Ok((format!("opened #{}", pr.number), OK))
-                }
-                Decision::Regenerate { cause, archive } => {
-                    let Some(entry) = plan.groups.iter().find(|p| &p.group == g) else {
-                        return Ok((
-                            "skipped: no carrier in the plan (picked up next run)".into(),
-                            OK,
-                        ));
-                    };
-                    regenerate(
-                        &git,
-                        forge,
-                        remote,
-                        base,
-                        &prefix,
-                        &base_state,
-                        &o,
-                        entry,
-                        *cause,
-                        *archive,
-                        identity,
-                        &tmp,
-                        from_bundle,
-                    )
-                }
-            }
-        })();
+            })();
         match result {
-            Ok((detail, code)) => {
+            Ok((detail, code, tracked)) => {
                 worst = worst.max(code);
+                if tracked == Tracked::No && !o.desired.is_empty() {
+                    untracked.push(g.clone());
+                }
                 rows.push(Row {
                     group: g.clone(),
                     decision: label,
@@ -558,6 +697,9 @@ pub fn publish(
             }
             Err(e) => {
                 worst = worst.max(FORGE);
+                if !o.desired.is_empty() {
+                    untracked.push(g.clone());
+                }
                 rows.push(Row {
                     group: g.clone(),
                     decision: format!("FAILED: {label}"),
@@ -566,8 +708,55 @@ pub fn publish(
             }
         }
     }
+    // I9 (liveness): pending work must not sit untracked indefinitely with exit 0.
+    if !dry_run && cfg.github.stale_after_hours > 0 {
+        for g in &untracked {
+            if let Some(age) = pending_age_hours(&git, &base_state, g)
+                && age >= u64::from(cfg.github.stale_after_hours)
+            {
+                annotate(
+                    "error",
+                    &format!(
+                        "`{g}` has had pending spec changes for {age} h without a tracked pull request (sync model I9). See the run table for why."
+                    ),
+                );
+                worst = worst.max(PROBLEMS);
+            }
+        }
+    }
     print_table(&rows, "Scripture publish");
     Ok(worst)
+}
+
+/// Hours since the newest commit on the base touching one of `group`'s pending specs.
+fn pending_age_hours(git: &Git, base: &BaseState, group: &str) -> Option<u64> {
+    let ws = &base.loaded.ws;
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "-1".into(),
+        "--format=%ct".into(),
+        base.sha.clone(),
+        "--".into(),
+    ];
+    for c in base.actionable(group) {
+        args.push(ws.repo_path(c.display_path()));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let at: u64 = git.run(&refs).ok()?.trim().parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now.saturating_sub(at) / 3600)
+}
+
+/// Where a regeneration's tree comes from.
+enum Source<'a> {
+    /// A carrier produced by the implement phase (untrusted; validated).
+    Carrier(&'a PlanGroup),
+    /// Implement started the group at this base but never finished it: publish an
+    /// empty `agent_failed` commit as failure memory (sync model §8.5).
+    Unfinished,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,91 +768,136 @@ fn regenerate(
     prefix: &str,
     base_state: &BaseState,
     o: &super::decide::Observation,
-    entry: &PlanGroup,
+    source: Source<'_>,
     cause: Cause,
     archive: bool,
     identity: (&str, &str),
     tmp: &std::path::Path,
     from_bundle: bool,
-) -> anyhow::Result<(String, u8)> {
+) -> anyhow::Result<(String, u8, Tracked)> {
     let g = &o.group;
     let cfg = base_state.config();
-    // The carrier must be the tip of the ref we imported (bundle) or created (all-in-one).
-    let name = carrier_ref_name(g);
-    let carrier_ref = if from_bundle {
-        format!("{INCOMING_REF}{name}")
-    } else {
-        format!("{CARRIER_REF}{name}")
-    };
-    let carrier = git
-        .rev_parse(&carrier_ref)?
-        .ok_or_else(|| anyhow::anyhow!("carrier for {g} not found"))?;
-    anyhow::ensure!(
-        carrier == entry.carrier,
-        "carrier ref doesn't match the plan"
-    );
-    // The plan's base must be on the base branch's first-parent chain, with the same
-    // configuration and protected files as the base we observed.
-    if !git.on_first_parent_chain(&entry.base_sha, &base_state.sha, 10_000)? {
-        return Ok((
-            "skipped: the plan's base is not on the base branch's first-parent chain".into(),
-            OK,
-        ));
-    }
-    let separate;
-    let base_at: &BaseState = if entry.base_sha == base_state.sha {
-        base_state
-    } else {
-        let changed = git.run(&[
-            "diff",
-            "--name-only",
-            "-z",
-            &entry.base_sha,
-            &base_state.sha,
-        ])?;
-        let globs = guard::protected_globs(cfg)?;
-        if changed
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .any(|p| globs.is_match(p))
-        {
-            return Ok((
-                "skipped: configuration or protected files changed since the plan ran".into(),
-                OK,
-            ));
-        }
-        separate = BaseState::load(
-            git,
-            &entry.base_sha,
-            &base_state.loaded.ws.roots.spec_prefix,
-            tmp,
-            &format!("plan-base-{name}"),
-        )?;
-        &separate
-    };
     let desired = base_state.desired(g);
-    if base_at.desired(g) != desired {
-        return Ok((
-            "skipped: the spec changed after the plan ran (picked up next run)".into(),
-            OK,
-        ));
-    }
-    let mut report = RunReport::from_untrusted(&entry.report);
-    // Only entities of this group may appear in the published report.
-    let known: BTreeSet<String> = desired.keys().cloned().collect();
-    report.entities.retain(|id, _| known.contains(id));
-    report.notes.retain(|id, _| known.contains(id));
-    let tree = git.tree_of(&entry.carrier)?;
-    let (tree, outcome, rejection) =
-        match validate_carrier(git, base_at, cfg, g, &tree, report.outcome) {
-            Ok(()) => (tree, report.outcome, None),
-            // Remember the rejection durably: an empty commit on the base, marked `rejected`.
-            Err(why) => (
-                git.tree_of(&entry.base_sha)?,
+    let separate;
+    let (base_at, base_sha, tree, report, outcome, rejection): (
+        &BaseState,
+        String,
+        String,
+        RunReport,
+        Outcome,
+        Option<String>,
+    ) = match source {
+        Source::Unfinished => {
+            let report = RunReport {
+                outcome: Outcome::AgentFailed,
+                error: Some(format!(
+                    "The implement job stopped before it finished this group (a timeout or a lost runner). Nothing from the attempt was published. Add the `{LABEL_REGENERATE}` label or dispatch the workflow with `retry` to try again."
+                )),
+                ..Default::default()
+            };
+            (
+                base_state,
+                base_state.sha.clone(),
+                git.tree_of(&base_state.sha)?,
+                report,
                 Outcome::AgentFailed,
-                Some(why),
-            ),
-        };
+                None,
+            )
+        }
+        Source::Carrier(entry) => {
+            // The carrier must be the tip of the ref we imported (bundle) or created
+            // (all-in-one).
+            let name = carrier_ref_name(g);
+            let carrier_ref = if from_bundle {
+                format!("{INCOMING_REF}{name}")
+            } else {
+                format!("{CARRIER_REF}{name}")
+            };
+            let carrier = git
+                .rev_parse(&carrier_ref)?
+                .ok_or_else(|| anyhow::anyhow!("carrier for {g} not found"))?;
+            anyhow::ensure!(
+                carrier == entry.carrier,
+                "carrier ref doesn't match the plan"
+            );
+            // The plan's base must be on the base branch's first-parent chain, with the
+            // same configuration and protected files as the base we observed.
+            if !git.on_first_parent_chain(&entry.base_sha, &base_state.sha, 10_000)? {
+                return Ok((
+                    "skipped: the plan's base is not on the base branch's first-parent chain"
+                        .into(),
+                    OK,
+                    Tracked::No,
+                ));
+            }
+            let base_at: &BaseState = if entry.base_sha == base_state.sha {
+                base_state
+            } else {
+                let changed = git.run(&[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    &entry.base_sha,
+                    &base_state.sha,
+                ])?;
+                let globs = guard::protected_globs(cfg)?;
+                if changed
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .any(|p| globs.is_match(p))
+                {
+                    return Ok((
+                        "skipped: configuration or protected files changed since the plan ran"
+                            .into(),
+                        OK,
+                        Tracked::No,
+                    ));
+                }
+                separate = BaseState::load(
+                    git,
+                    &entry.base_sha,
+                    &base_state.loaded.ws.roots.spec_prefix,
+                    tmp,
+                    &format!("plan-base-{name}"),
+                )?;
+                &separate
+            };
+            if base_at.desired(g) != desired {
+                return Ok((
+                    "skipped: the spec changed after the plan ran (picked up next run)".into(),
+                    OK,
+                    Tracked::No,
+                ));
+            }
+            let mut report = RunReport::from_untrusted(&entry.report);
+            // Only entities of this group may appear in the published report.
+            let known: BTreeSet<String> = desired.keys().cloned().collect();
+            report.entities.retain(|id, _| known.contains(id));
+            report.notes.retain(|id, _| known.contains(id));
+            let tree = git.tree_of(&entry.carrier)?;
+            let validation = if report.outcome == Outcome::Printed {
+                Err("the outcome is `printed`; the print runner implements nothing".to_string())
+            } else {
+                validate_carrier(git, base_at, cfg, g, &tree, report.outcome)
+            };
+            match validation {
+                Ok(()) => {
+                    let outcome = report.outcome;
+                    (base_at, entry.base_sha.clone(), tree, report, outcome, None)
+                }
+                // Remember the rejection durably: an empty commit on the base, marked
+                // `rejected`.
+                Err(why) => (
+                    base_at,
+                    entry.base_sha.clone(),
+                    git.tree_of(&entry.base_sha)?,
+                    report,
+                    Outcome::AgentFailed,
+                    Some(why),
+                ),
+            }
+        }
+    };
     let regenerations = match cause {
         Cause::Conflict => o.marker.as_ref().map(|m| m.regenerations + 1).unwrap_or(1),
         _ => 0,
@@ -682,15 +916,19 @@ fn regenerate(
         closed_by: None,
     };
     if marker.body().len() > marker::MAX_MARKER_BYTES {
-        return Ok(("REJECTED: too many entities in one group for the state marker; use group_by = \"system\"".into(), FORGE));
+        return Ok((
+            "REJECTED: too many entities in one group for the state marker; use group_by = \"system\"".into(),
+            FORGE,
+            Tracked::No,
+        ));
     }
     let mut changes = base_at.actionable(g);
     changes.extend(base_at.cosmetic(g));
     let message = commit_message(g, &changes, &marker);
-    let commit = git.commit_tree(&tree, &entry.base_sha, &message, identity, None)?;
+    let commit = git.commit_tree(&tree, &base_sha, &message, identity, None)?;
     let mut shown = report.clone();
+    shown.outcome = outcome;
     if let Some(why) = &rejection {
-        shown.outcome = Outcome::AgentFailed;
         shown.error = Some(format!(
             "Scripture rejected the agent's output: {why}. Nothing from it was published."
         ));
@@ -698,20 +936,32 @@ fn regenerate(
     let pr_body = body::render(
         &base_at.loaded.ws,
         forge,
-        &entry.base_sha,
+        &base_sha,
         g,
         &changes,
         &shown,
         Some(&marker),
     );
+    let pr_title = title(g, changes.len(), shown.outcome);
+    // Everything that leaves: the body, the title and every added or changed blob
+    // (raw bytes, binary files included). A scan that can't complete fails closed.
     let secrets = forge.secrets();
-    let diff = git
-        .run(&["diff", &entry.base_sha, &commit])
-        .unwrap_or_default();
-    if contains_secret(&pr_body, &secrets) || contains_secret(&diff, &secrets) {
+    let leaked = contains_secret(&pr_body, &secrets)
+        || contains_secret(&pr_title, &secrets)
+        || tree_leak(
+            git,
+            &git.tree_of(&base_sha)?,
+            &tree,
+            &secrets,
+            MAX_CHANGED_FILES,
+        )
+        .context("could not scan the outgoing commit for credentials")?
+        .is_some();
+    if leaked {
         return Ok((
             "REJECTED: outgoing content contains a credential".into(),
             FORGE,
+            Tracked::No,
         ));
     }
     let branch = super::observe::branch_name(prefix, g);
@@ -735,7 +985,6 @@ fn regenerate(
         prefix,
     )?;
 
-    let pr_title = title(g, changes.len(), shown.outcome);
     let number = match &o.open_pr {
         Some(pr) => {
             forge.update_pr(pr.number, Some(&pr_title), Some(&pr_body), false)?;
@@ -786,12 +1035,20 @@ fn regenerate(
         }
     }
     if let Some(why) = rejection {
-        return Ok((format!("#{number} REJECTED carrier: {why}"), FORGE));
+        return Ok((
+            format!("#{number} REJECTED carrier: {why}"),
+            FORGE,
+            Tracked::Yes,
+        ));
     }
     let code = match outcome {
         Outcome::AgentFailed => AGENT,
         Outcome::VerifyFailed => VERIFY,
         _ => OK,
     };
-    Ok((format!("#{number} ({})", outcome.as_str()), code))
+    Ok((
+        format!("#{number} ({})", outcome.as_str()),
+        code,
+        Tracked::Yes,
+    ))
 }

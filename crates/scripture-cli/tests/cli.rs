@@ -293,3 +293,51 @@ fn removal_of_a_locked_entity_with_a_yaml_typo_is_not_a_removal() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["changes"].as_array().unwrap().is_empty(), "{v}");
 }
+
+#[test]
+fn apply_commit_leaves_verification_outputs_unstaged() {
+    let r = Repo::new();
+    r.init_with_agent(GOOD_AGENT, &["echo generated > src/generated.txt"]);
+    r.write(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "## Responsibilities\n- Bill."),
+    );
+    r.commit_all("spec");
+    let out = r.scripture(&["apply", "--yes", "--commit"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let files = r.git(&["show", "--name-only", "--format="]);
+    assert!(files.contains("src/billing_invoice.txt"), "{files}");
+    assert!(
+        !files.contains("generated"),
+        "verification output committed: {files}"
+    );
+    assert!(
+        r.git(&["status", "--porcelain"])
+            .contains("src/generated.txt")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_commit_refuses_to_commit_a_symlink() {
+    let agent = r#"
+report="$1"
+mkdir -p src
+ln -s /etc/hosts src/hosts-link
+printf '{"summary":"done","entities":{}}' > "$report"
+"#;
+    let r = Repo::new();
+    r.init_with_agent(agent, &[]);
+    r.write("scripture/a.md", &spec_entity("utility", "A", "a"));
+    r.commit_all("spec");
+    let head = r.git(&["rev-parse", "HEAD"]);
+    let out = r.scripture(&["apply", "--yes", "--commit"]);
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), head, "nothing committed");
+    assert_eq!(
+        r.git(&["diff", "--cached", "--name-only"]),
+        "",
+        "nothing left staged"
+    );
+}

@@ -17,30 +17,45 @@ use scripture_core::git::Git;
 
 use self::decide::{Observation, decide};
 use self::observe::{BaseState, TempWorktree, branch_groups, fetch, observe};
-use self::plan_file::{BUNDLE_FILE, CARRIER_REF, PLAN_FILE, PlanFile, PlanGroup, SCHEMA};
+use self::plan_file::{
+    BUNDLE_FILE, CARRIER_REF, Deferred, PLAN_FILE, PlanFile, PlanGroup, Started,
+};
 use crate::agent::runner_for;
 use crate::cli::{Phase, ReconcileArgs};
 use crate::ctx::{Ctx, load_at};
 use crate::exit::{FORGE, OK, USAGE, WithCode, fail};
 use crate::forge::{Forge, forge_from_env};
 use crate::output::{BOLD, DIM, paint};
-use crate::rundir::{RunDir, new_run_id};
-use crate::transaction::{self, TxInput};
+use crate::rundir::{RunDir, new_run_id, rfc3339_now};
+use crate::sanitize::{contains_secret, md_cell, tree_leak};
+use crate::transaction::{self, Outcome, RunReport, TxInput};
 
-/// The bot identity (name, email). `SCRIPTURE_BOT_LOGIN` (e.g. `my-app[bot]`) is
-/// resolved through the forge to `<id>+<login>@users.noreply.github.com`.
-pub fn bot_identity(cfg: &scripture_core::Config, forge: &dyn Forge) -> (String, String) {
-    if let Ok(login) = std::env::var("SCRIPTURE_BOT_LOGIN")
-        && !login.trim().is_empty()
-        && let Ok(Some(id)) = forge.user_id(login.trim())
-    {
-        let login = login.trim().to_string();
-        return (
-            login.clone(),
-            format!("{id}+{login}@users.noreply.github.com"),
-        );
+/// The bot identity (name, email), from the configuration at the base so both phases
+/// agree (sync model §8.2). `github.bot_login` (e.g. `my-app[bot]`) is resolved
+/// through the forge to `<id>+<login>@users.noreply.github.com`; failing to resolve it
+/// is a configuration error, never a silent fallback.
+pub fn bot_identity(
+    cfg: &scripture_core::Config,
+    forge: &dyn Forge,
+) -> anyhow::Result<(String, String)> {
+    let login = cfg.github.bot_login.trim();
+    if login.is_empty() {
+        return Ok((cfg.github.bot_name.clone(), cfg.github.bot_email.clone()));
     }
-    (cfg.github.bot_name.clone(), cfg.github.bot_email.clone())
+    match forge.user_id(login) {
+        Ok(Some(id)) => Ok((
+            login.to_string(),
+            format!("{id}+{login}@users.noreply.github.com"),
+        )),
+        Ok(None) => Err(fail(
+            USAGE,
+            format!("github.bot_login `{login}` doesn't exist"),
+        )),
+        Err(e) => Err(fail(
+            USAGE,
+            format!("could not resolve github.bot_login `{login}`: {e:#}"),
+        )),
+    }
 }
 
 /// Parses `90s`, `45m`, `2h`, `1h30m`.
@@ -115,10 +130,10 @@ pub fn print_table(rows: &[Row], title: &str) {
         for r in rows {
             let _ = writeln!(
                 f,
-                "| `{}` | {} | {} |",
-                r.group,
-                r.decision.replace('|', "/"),
-                r.detail.replace('|', "/")
+                "| {} | {} | {} |",
+                md_cell(&r.group),
+                md_cell(&r.decision),
+                md_cell(&r.detail)
             );
         }
         let _ = writeln!(f);
@@ -127,7 +142,10 @@ pub fn print_table(rows: &[Row], title: &str) {
 
 pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
     let local = ctx.load()?;
-    let git = local.require_git()?.clone();
+    let tmp = temp_root();
+    std::fs::create_dir_all(tmp.join("empty-hooks"))?;
+    // Agents run in worktrees of this repository, so every git call is hardened.
+    let git = local.require_git()?.hardened(&tmp.join("empty-hooks"));
     let cfg = local.ws.config.clone();
     let prefix = cfg.github.branch_prefix.clone();
     if prefix.trim().is_empty() {
@@ -159,12 +177,17 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
     let b_sha = git
         .rev_parse(&format!("refs/remotes/{}/{base}", args.remote))?
         .ok_or_else(|| fail(FORGE, format!("{}/{base} not found", args.remote)))?;
-    let (bot_name, bot_email) = bot_identity(&cfg, forge.as_ref());
-    let tmp = temp_root();
-    std::fs::create_dir_all(&tmp)?;
     let spec_prefix = local.ws.roots.spec_prefix.clone();
     let base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "base")?;
     let bcfg = base_state.config().clone();
+    let (bot_name, bot_email) = bot_identity(&bcfg, forge.as_ref())?;
+    let kind = args.runner.map(Into::into).unwrap_or(bcfg.agent.runner);
+    if kind == scripture_core::config::RunnerKind::Print && !args.dry_run {
+        return Err(fail(
+            USAGE,
+            "reconcile can't use the print runner (it implements nothing); use `scripture plan` to see the prompts",
+        ));
+    }
 
     let mut groups: BTreeSet<String> = base_state.groups();
     groups.extend(branch_groups(&git, &args.remote, &prefix)?.into_keys());
@@ -214,11 +237,10 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
         .transpose()?
         .map(|d| Instant::now() + d);
     let worst_case = Duration::from_secs(bcfg.agent.timeout_secs + bcfg.verify.timeout_secs);
-    let kind = args.runner.map(Into::into).unwrap_or(bcfg.agent.runner);
-    let mut plan = PlanFile {
-        schema: SCHEMA.into(),
-        groups: Vec::new(),
-    };
+    let mut plan = PlanFile::new();
+    plan.base_sha = Some(b_sha.clone());
+    let mut runner_checked = false;
+    let forge_secrets = forge.secrets();
     let mut rows = Vec::new();
     let mut agent_groups = 0u32;
     let mut spent = 0.0f64;
@@ -243,43 +265,91 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
             continue;
         }
         let over_deadline = deadline.is_some_and(|d| Instant::now() + worst_case > d);
-        if agent_groups >= bcfg.github.max_groups_per_run
+        let n = base_state.actionable(&o.group).len();
+        let deferral = if agent_groups >= bcfg.github.max_groups_per_run
             || over_deadline
             || spent >= bcfg.agent.max_run_budget_usd
             || crate::process::interrupted()
         {
+            Some("run limits reached; picked up next run".to_string())
+        } else if changes_started + n > bcfg.sync.max_changes && !args.allow_large {
+            // Large-change guard (sync model §6): counts only work that would start now.
+            Some(format!(
+                "large-change guard: {n} change(s) would exceed sync.max_changes = {}; split the group, or dispatch the workflow with allow-large{}",
+                bcfg.sync.max_changes,
+                if base_state.loaded.lock.entries.is_empty() {
+                    " (onboarding an existing codebase? `scripture lock --all` records it as implemented)"
+                } else {
+                    ""
+                }
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = deferral {
             rows.push(Row {
                 group: o.group.clone(),
                 decision: "deferred".into(),
-                detail: "run limits reached; picked up next run".into(),
+                detail: reason.clone(),
+            });
+            plan.deferred.push(Deferred {
+                group: o.group.clone(),
+                reason,
             });
             continue;
         }
-        // Large-change guard (sync model §6): counts only work that would start now.
-        let n = base_state.actionable(&o.group).len();
-        if changes_started + n > bcfg.sync.max_changes && !args.allow_large {
-            rows.push(Row {
-                group: o.group.clone(),
-                decision: "deferred".into(),
-                detail: format!(
-                    "large-change guard: {n} change(s) would exceed sync.max_changes = {} (onboarding? run `scripture lock --all`; or dispatch with --allow-large)",
-                    bcfg.sync.max_changes
-                ),
-            });
-            continue;
+        if !runner_checked {
+            // Environment problems fail the whole run before any group is started.
+            runner_for(&bcfg.agent, kind).preflight()?;
+            runner_checked = true;
         }
         changes_started += n;
         agent_groups += 1;
-        let entry = regenerate(
+        // Recorded before the agent runs: a group that dies mid-run still leaves
+        // failure memory for publish (sync model §8.5).
+        plan.started.push(Started {
+            group: o.group.clone(),
+            base_sha: base_state.sha.clone(),
+            started_at: rfc3339_now(),
+        });
+        if args.phase == Phase::Implement {
+            write_plan(&git, &plan, &out_dir)?;
+        }
+        let identity = (bot_name.as_str(), bot_email.as_str());
+        let entry = match regenerate(
             &git,
             &base_state,
             &o.group,
             &tmp,
             kind,
-            (&bot_name, &bot_email),
+            identity,
             deadline,
+            &forge_secrets,
             ctx,
-        )?;
+        ) {
+            Ok(entry) => entry,
+            Err(e) => {
+                anstream::eprintln!("  {} {}: {e:#}", paint(BOLD, "error"), o.group);
+                match failed_entry(
+                    &git,
+                    &base_state,
+                    &o.group,
+                    identity,
+                    "",
+                    format!("Scripture failed while implementing this group: {e:#}"),
+                ) {
+                    Ok(entry) => entry,
+                    Err(e2) => {
+                        rows.push(Row {
+                            group: o.group.clone(),
+                            decision: format!("FAILED: {}", decision.label()),
+                            detail: format!("{e2:#}"),
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
         spent += entry
             .report
             .get("cost_usd")
@@ -324,11 +394,15 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
                 ctx,
                 &git,
                 forge.as_ref(),
-                &plan,
+                &publish::Input {
+                    plan: &plan,
+                    implement_ran: true,
+                    from_bundle: false,
+                    unimportable: BTreeSet::new(),
+                },
                 &args.remote,
                 &base,
                 &retry,
-                false,
                 false,
             )
         }
@@ -342,8 +416,51 @@ pub fn default_out() -> PathBuf {
     }
 }
 
+fn carrier_ref(group: &str) -> String {
+    format!(
+        "{CARRIER_REF}{}",
+        observe::branch_name("", group).trim_start_matches("sync/")
+    )
+}
+
+/// A plan entry recording that nothing from this attempt may be published: an empty
+/// carrier on the base and an `agent_failed` report whose only text is `error`
+/// (Scripture's own words). Publish turns it into failure memory.
+pub fn failed_entry(
+    git: &Git,
+    base: &BaseState,
+    group: &str,
+    identity: (&str, &str),
+    runner: &str,
+    error: String,
+) -> anyhow::Result<PlanGroup> {
+    let tree = git.tree_of(&base.sha)?;
+    let carrier = git.commit_tree(
+        &tree,
+        &base.sha,
+        "scripture carrier (nothing published)",
+        identity,
+        None,
+    )?;
+    git.run(&["update-ref", &carrier_ref(group), &carrier])?;
+    let report = RunReport {
+        run_id: new_run_id(),
+        runner: runner.to_string(),
+        outcome: Outcome::AgentFailed,
+        error: Some(error),
+        ..Default::default()
+    };
+    Ok(PlanGroup {
+        group: group.to_string(),
+        base_sha: base.sha.clone(),
+        carrier,
+        report: serde_json::to_value(&report)?,
+    })
+}
+
 /// Runs the apply transaction for `group` in a fresh worktree of the base, and commits
-/// a tree carrier.
+/// a tree carrier. Output that fails staging validation or contains a credential is
+/// replaced by a [`failed_entry`].
 #[allow(clippy::too_many_arguments)]
 fn regenerate(
     git: &Git,
@@ -353,6 +470,7 @@ fn regenerate(
     kind: scripture_core::config::RunnerKind,
     identity: (&str, &str),
     deadline: Option<Instant>,
+    forge_secrets: &[String],
     ctx: &Ctx,
 ) -> anyhow::Result<PlanGroup> {
     let wt = TempWorktree::create(
@@ -366,11 +484,14 @@ fn regenerate(
     let wt_git = wt.git.clone();
     let cfg = &loaded.ws.config;
     let runner = runner_for(&cfg.agent, kind);
+    let runner_name = runner.name();
     let actionable = base.actionable(group);
     let cosmetic = base.cosmetic(group);
     if !actionable.is_empty() {
         runner.preflight()?;
     }
+    let mut secrets = crate::env::secret_values(&cfg.agent);
+    secrets.extend(forge_secrets.iter().cloned());
     let run = RunDir::create(git.root())?;
     anstream::eprintln!(
         "{} {group}: {} change(s)",
@@ -394,22 +515,38 @@ fn regenerate(
     })?;
     let hooks = run.path.join("empty-hooks");
     let hardened = wt_git.hardened(&hooks);
-    transaction::stage(
+    let discard = |why: String| failed_entry(git, base, group, identity, runner_name, why);
+    if let Err(e) = transaction::stage(
         &hardened,
         &tx,
+        &loaded,
         &loaded.ws.repo_path(scripture_core::lock::LOCK_FILE),
-    )?;
+    ) {
+        return discard(format!("{e:#}. Nothing from this attempt was published."));
+    }
     let carrier = hardened
         .commit("scripture carrier", Some(identity), true)
         .context("could not commit the carrier")?;
-    git.run(&[
-        "update-ref",
-        &format!(
-            "{CARRIER_REF}{}",
-            observe::branch_name("", group).trim_start_matches("sync/")
-        ),
-        &carrier,
-    ])?;
+    // Nothing leaves this job (plan artefact, bundle) without a credential scan.
+    let leaked = if contains_secret(&serde_json::to_string(&tx.report)?, &secrets) {
+        Some("the run report".to_string())
+    } else {
+        tree_leak(
+            &hardened,
+            &git.tree_of(&base.sha)?,
+            &hardened.tree_of(&carrier)?,
+            &secrets,
+            publish::MAX_CHANGED_FILES,
+        )
+        .context("could not scan the carrier for credentials")?
+        .map(|_| "a changed file".to_string())
+    };
+    if let Some(what) = leaked {
+        return discard(format!(
+            "the agent's output contained a credential value (in {what}); it was discarded and nothing was published. Rotate the credential if it is real"
+        ));
+    }
+    git.run(&["update-ref", &carrier_ref(group), &carrier])?;
     Ok(PlanGroup {
         group: group.to_string(),
         base_sha: base.sha.clone(),
@@ -432,10 +569,7 @@ fn write_plan(git: &Git, plan: &PlanFile, out: &std::path::Path) -> anyhow::Resu
         bundle.display().to_string(),
     ];
     for g in &plan.groups {
-        args.push(format!(
-            "{CARRIER_REF}{}",
-            observe::branch_name("", &g.group).trim_start_matches("sync/")
-        ));
+        args.push(carrier_ref(&g.group));
     }
     for base in plan
         .groups

@@ -789,6 +789,60 @@ impl Git {
             .sum())
     }
 
+    /// Streams the raw contents of blobs (one `cat-file --batch` process) to `f`. Fails
+    /// on any missing or non-blob object, so callers scanning content fail closed.
+    pub fn for_each_blob(&self, shas: &[String], mut f: impl FnMut(&str, &[u8])) -> Result<()> {
+        if shas.is_empty() {
+            return Ok(());
+        }
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(GitError::Spawn)?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let fail = |why: String| GitError::Failed {
+            args: "cat-file --batch".into(),
+            stderr: why,
+        };
+        let mut result = Ok(());
+        for sha in shas {
+            let mut header = String::new();
+            if reader.read_line(&mut header).map_err(GitError::Spawn)? == 0 {
+                result = Err(fail(format!("no output for {sha}")));
+                break;
+            }
+            let fields: Vec<&str> = header.trim_end().split(' ').collect();
+            if fields.len() != 3 || fields[1] != "blob" {
+                result = Err(fail(format!("{sha} is not a readable blob")));
+                break;
+            }
+            let size: usize = fields[2].parse().map_err(|_| fail("bad size".into()))?;
+            let mut buf = vec![0u8; size + 1]; // content + trailing LF
+            reader.read_exact(&mut buf).map_err(GitError::Spawn)?;
+            buf.pop();
+            f(sha, &buf);
+        }
+        drop(reader);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = writer.join();
+        result
+    }
+
+    /// Writes the index as a tree and returns its id.
+    pub fn write_tree(&self) -> Result<String> {
+        Ok(self.run(&["write-tree"])?.trim().to_string())
+    }
+
     /// Bytes of `path` in `rev`'s tree, if present.
     pub fn show_bytes(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
         let out = self.run_raw(["show", &format!("{rev}:{path}")])?;

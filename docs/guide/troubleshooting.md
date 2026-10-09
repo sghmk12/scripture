@@ -5,7 +5,9 @@
 | `no Scripture workspace found` | No `scripture.toml` here or above | `scripture init`, or pass `--root` |
 | `this workspace requires Scripture X` | `requires` in `scripture.toml` excludes this binary | Install the matching version |
 | `the working tree has changes outside the spec` | `apply` needs to attribute changes to the agent | Commit/stash, or `--allow-dirty` |
-| `N changes are pending, more than sync.max_changes` | The large-change guard | Onboarding? `scripture lock --all`. Otherwise narrow with ids or `--allow-large` |
+| `N changes are pending, more than sync.max_changes` | The large-change guard | Onboarding an existing codebase (empty lock)? `scripture lock --all`. Otherwise narrow with ids, pass `--allow-large`, or dispatch the workflow with `allow-large` (never `lock --all`: it would record unimplemented specs as implemented) |
+| `::error::… without a tracked pull request (sync model I9)` | A group has had pending work for over `github.stale_after_hours` without a PR | Read the run table's detail for the group: deferred by limits, the large-change guard, a skipped plan. Fix the cause or dispatch with `retry` |
+| `could not resolve github.bot_login` | The login in `scripture.toml` doesn't exist | Use the App's bot login, `<app-slug>[bot]` |
 | `Claude Code X is too old` | `--permission-prompts` needs ≥ 2.1.259 | `npm install -g @anthropic-ai/claude-code@latest` |
 | `guard: agent modified spec file … (restored)` | The agent touched the spec; it was reverted (copies under the run dir's `reverted/`) | Nothing. Consider tightening the instructions |
 | `S004 broken-relation` | A ref doesn't resolve | Fix the id/path; see the hint |

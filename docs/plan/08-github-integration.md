@@ -77,7 +77,6 @@ jobs:
         with:
           command: publish
           github-token: ${{ steps.app.outputs.token }}
-          bot-login: ${{ steps.app.outputs.app-slug }}[bot]
 ```
 
 ```yaml
@@ -107,7 +106,7 @@ The composite `action.yml` at the repository root has these inputs:
 |-------|---------|-------|
 | `command` | `reconcile` | Passed through `env`, never interpolated into `run:` |
 | `version` | `source` | `source` builds `scripture` from the action's own tree, with `RUSTUP_TOOLCHAIN=stable` (so the repository's `rust-toolchain.toml` is ignored) and an isolated `CARGO_HOME`. A release version downloads the archive and verifies it with `gh attestation verify` (M6) |
-| `bot-login` | `""` | The App's bot login (`<slug>[bot]`). Publish resolves its user id and uses `<id>+<login>@users.noreply.github.com` as the commit identity |
+| `allow-large` | `false` | Adds `--allow-large` to `reconcile` for one run (exposed as a dispatch input) |
 | `github-token` | `${{ github.token }}` | Exposed only to the scripture step, as `SCRIPTURE_GITHUB_TOKEN` |
 | `anthropic-api-key` | `""` | Exposed only to the scripture step |
 | `claude-version` | the tested pin (`2.1.295`) | Installed **before** any secret is in the environment, with `npm install -g --ignore-scripts` |
@@ -128,9 +127,14 @@ never for `check` or `publish`.
 - **Recommended:** a GitHub App with Contents, Pull requests and Issues set to
   read/write. **Do not grant Workflows.** Its token lets implementation PRs trigger CI,
   which the default `GITHUB_TOKEN` cannot do.
-- **Bot identity:** `github.bot_name` / `github.bot_email`. The default is
-  `github-actions[bot]` / `41898282+github-actions[bot]@users.noreply.github.com`.
-  App users set `<slug>[bot]` / `<app-user-id>+<slug>[bot]@users.noreply.github.com`.
+- **Bot identity:** configuration at the base branch, read by **both** phases, so
+  implement and publish always agree on which commits are the bot's
+  ([sync model §8.2](../../scripture/sync-model.md)). App users set
+  `github.bot_login = "<slug>[bot]"`; each phase resolves its user id through the API
+  and uses `<id>+<slug>[bot]@users.noreply.github.com`, and an unresolvable login is
+  exit 2, never a silent fallback. Without `bot_login`, `github.bot_name` /
+  `github.bot_email` apply (default `github-actions[bot]` /
+  `41898282+github-actions[bot]@users.noreply.github.com`, right for `GITHUB_TOKEN`).
   Both author and committer are set on every commit.
 - **Token resolution:** `SCRIPTURE_GITHUB_TOKEN`, then `GITHUB_TOKEN`, then `GH_TOKEN`,
   then `gh auth token --hostname <host>`. There is deliberately no `--token` flag,

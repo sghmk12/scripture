@@ -45,3 +45,7 @@ scripture reconcile [--phase all|implement] [--out <dir>] [--base <branch>] [--r
 
 - [ ] The scenarios in [10 §3](../../../docs/plan/10-testing.md) pass against a bare origin and the fake forge.
 - [ ] A second run with no changes performs zero writes (I4).
+- [ ] `reconcile` refuses the print runner (exit 2) unless `--dry-run`.
+- [ ] An error inside one group becomes failure memory for that group; later groups still run.
+- [ ] A credential in agent output is never written to the plan or bundle.
+- [ ] `github.bot_login` is resolved from the base configuration; an unresolvable login is exit 2.

@@ -61,6 +61,7 @@ MUST, SHOULD and MAY are used as in RFC 2119.
 | **I6** Human precedence | Scripture never force-pushes or deletes a branch that contains human commits. It archives them first (§8.4). |
 | **I7** Determinism | Given the same S, L and config, `status`, `diff` and prompt rendering are byte-identical on every platform. |
 | **I8** Sidecar | Apart from agent edits during `apply`/`reconcile`, Scripture writes only under the spec root, its run directory (§7.2), and (opt-in, `init --github`) `.github/workflows/`. |
+| **I9** Liveness | After every `publish`, each group with a non-empty `D_g` is in exactly one *tracked* state: an open PR whose marker equals `D_g` (implemented, failed or rejected: failure memory), an open PR labelled `scripture:needs-attention` (held), or a reviewer-closed PR for exactly `D_g` (rejection memory). Any other group (deferred, skipped, failed this run) is *untracked*. A group untracked for `github.stale_after_hours` (default 24) since the newest base commit touching its pending specs makes `publish` emit an error annotation and exit non-zero. Hold is only ever decided when an open PR exists to carry it. |
 
 ### 3. Pending changes
 
@@ -128,11 +129,14 @@ fixed.
 ### 6. Large-change guard
 
 `apply` MUST refuse to start when its selection has more than `sync.max_changes`
-actionable changes (default 25), unless `--allow-large` is given (exit 2, suggesting
-`scripture lock --all`). `reconcile` applies the guard **after** deciding. It counts
-only the changes of groups it is about to regenerate, in order. A group that would
-exceed the limit is deferred and reported, with the same suggestion. Every non-agent
-decision still executes, and the run doesn't fail.
+actionable changes (default 25), unless `--allow-large` is given (exit 2). It suggests
+`scripture lock --all` only while the lock is empty (onboarding), since otherwise that
+would record unimplemented specs as implemented. `reconcile` applies the guard
+**after** deciding. It counts only the changes of groups it is about to regenerate, in
+order. A group that would exceed the limit is deferred, recorded in the plan with the
+reason, and reported. The workflow's `allow-large` dispatch input lifts the guard for
+one run. Every non-agent decision still executes, and the run doesn't fail; a deferral
+that persists is caught by I9.
 
 ### 7. `apply`: one implementation run
 
@@ -162,8 +166,10 @@ Either the lock is updated exactly as I3 requires, or it is not touched at all.
      `<run dir>/reverted/` and print its paths.
    - Check `.git/config`, hooks and refs. Restore them, and report any change in either
      direction. If HEAD moved, `git reset --soft <original>`.
-   - Record the paths changed since *before* as the agent's change set (union across
-     attempts).
+   - After each **agent** invocation (never after verification), record the paths
+     changed since *before* as the agent's change set (union across attempts). The final
+     change set is the paths that still differ, restricted to that union and with
+     protected paths removed.
    - Every git call after the agent's first run is *hardened*:
      `-c core.hooksPath=<empty dir> -c core.fsmonitor=false -c commit.gpgsign=false`,
      `GIT_NO_REPLACE_OBJECTS=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
@@ -180,7 +186,11 @@ Either the lock is updated exactly as I3 requires, or it is not touched at all.
    is untouched (exit 3).
 10. **Commit** (`--commit` / `--pr`): stage the agent's change set, the lock, and the
     spec paths that were dirty at preflight. Files changed only by verification are
-    left unstaged and listed. Commit with trailers:
+    left unstaged and listed. The staged tree is then validated against `HEAD` like a
+    carrier (§8.6): no protected paths, no spec paths other than the lock and the
+    author's own edits, no symlinks or gitlinks, no `.git` components. On failure the
+    index is reset and the run exits 3. The commit is made with hardened git, under
+    the `user.name`/`user.email` read before the agent ran. Commit with trailers:
 
     ```
     scripture: implement billing/invoice (+2 more)
@@ -192,8 +202,10 @@ Either the lock is updated exactly as I3 requires, or it is not touched at all.
     Scripture-Run: 20261008T120000Z-1a2b3c4d
     Scripture-State: {"v":1,"group":"billing","desired":{"billing/invoice":"<40 hex>","billing/tax-calculator":"<40 hex>","legacy/exporter":null},"outcome":"implemented","regenerations":0,"attempted_at":"2026-10-08T12:00:00Z","closed_by":null}
     ```
-11. **Publish** (`--pr`): push and open a PR. A failed verification adds the label
-    `scripture:failed` and a `[verification failed]` title prefix.
+11. **Publish** (`--pr`): scan every blob the commit adds or changes, and the PR text,
+    for credential values (§8.7), then push (hardened, `--no-verify`) and open a PR. A
+    failed verification adds the label `scripture:failed` and a `[verification failed]`
+    title prefix.
 
 Exit codes: `0` success · `2` usage/preflight · `3` agent failed · `4` verification
 failed (the lock *is* updated, because the code targets that spec) · `5` git/forge.
@@ -283,8 +295,17 @@ itself:
 - `br`, the tip of `branch(g)`, and the commits in `B..br` (parents, tree, author and
   committer);
 - the open PR for `branch(g)`: its number, labels and body marker;
-- the closed PRs for `branch(g)`, ordered by `closed_at`;
+- the closed PRs for `branch(g)`, ordered by `closed_at`, each with its merged flag and
+  head SHA;
 - the `--retry` set.
+
+Markers whose `group` is not `g` are ignored wherever they are read.
+
+The **bot identity** is configuration, read from `scripture.toml` at `B` by both
+phases, so they always agree: with `github.bot_login` set (`<app-slug>[bot]`), it is
+that login with email `<id>+<login>@users.noreply.github.com`, where `<id>` is resolved
+through the forge; failing to resolve it is exit 2, never a fallback. Otherwise it is
+`github.bot_name`/`github.bot_email`.
 
 A commit in `B..br` is **human** unless both its author and its committer equal the bot
 identity. A merge commit whose tree equals the clean merge of its parents
@@ -296,9 +317,11 @@ regenerated, and the label is removed.
 #### 8.3 The decision
 
 ```
-let human = br has human commits in B..br
-let force = g ∈ --retry or PR has label scripture:regenerate
-let M     = trailer marker of br's tip if it is a bot commit, else PR body marker
+let consumed = not PR and br == head SHA of a merged PR for branch(g)     # squash/rebase/merge
+let human    = br has human commits in B..br and not consumed
+let ahead    = B..br non-empty and not consumed
+let force    = g ∈ --retry or PR has label scripture:regenerate
+let M        = trailer marker of br's tip if it is a bot commit, else PR body marker
 
 if PR and an id in M.desired has a change that is non-actionable for a *transient*
    reason (blocked by validation errors, load-frozen, or a held removal):
@@ -306,19 +329,23 @@ if PR and an id in M.desired has a change that is non-actionable for a *transien
 if D_g is empty (nothing actionable):
     if PR and not human: Close(PR, superseded; marker closed_by=scripture) + DeleteBranch
     elif PR: Hold (label needs-attention)
-    elif br and not human: DeleteBranch                                      # leftovers
-    else: Nothing
+    elif br and not human: DeleteBranch                       # leftovers, consumed branches
+    else: Nothing                                             # unmerged human work, no PR: left alone
 if PR and M.desired == D_g and not force:
     if not human and merge-check(B, br) conflicts:
         if M.regenerations < max_regenerations: Regenerate(conflict)
         else: Hold (label needs-attention: "conflicts with base")
     else: Refresh (labels/marker only, if they differ)                      # I4: usually no writes
-if human and not force:  Hold ("spec moved on; branch has human commits")
+if PR and human and not force:  Hold ("spec moved on; branch has human commits")
 if not PR and last unmerged closed PR (not closed_by=scripture) has desired == D_g and g ∉ --retry:
     Nothing                                                                   # rejected by humans
-if not PR and br is bot-only and B..br non-empty and M.desired == D_g: OpenPr(br)   # crash/403 recovery
-Regenerate(spec change | forced)
+if not PR and br and not human and ahead and M.desired == D_g: OpenPr(br)  # crash/403 recovery
+Regenerate(spec change | forced), archiving first if human                  # §8.4
 ```
+
+Hold is decided only with an open PR, which carries the label and the explanation.
+Without a PR, unmerged human commits are archived and the group regenerated, so a
+closed PR can't silently block its group forever (I9).
 
 Every **Regenerate** (spec change, forced, or conflict) counts against
 `max_groups_per_run`, the run budget and the deadline before it starts. If none of
@@ -330,9 +357,11 @@ them allows it, the group is reported as deferred. Groups are processed in this 
 
 #### 8.4 Archiving
 
-Before a branch with human commits is overwritten (a forced regeneration), its tip is
-pushed to `<branch_prefix>archive/<g'>/<sha7>` with lease "must not exist", and the PR
-gets a comment linking it.
+Before a branch with unmerged human commits is overwritten (a forced regeneration, or
+a regeneration after its PR was closed), its tip is pushed to
+`<branch_prefix>archive/<g'>/<sha7>` with lease "must not exist", and the PR (if any)
+gets a comment linking it. A consumed branch (§8.3) needs no archive: its content
+reached the base, and the merged PR keeps its commits.
 
 #### 8.5 Two phases
 
@@ -342,20 +371,34 @@ runs both in one process. The validator always runs
 ([ADR-0010](../docs/plan/decisions/0010-two-phase-reconcile.md)).
 
 - **Implement**
-  1. Observe and `decide` each group.
-  2. For each `Regenerate`, create a fresh detached worktree of `B` and run the apply
-     transaction for `P_g` (§7 steps 4–9).
-  3. Commit the result as a **tree carrier**.
-  4. Emit `plan.json` (`scripture.plan/v1`) with one entry per regenerated group:
+  1. Observe and `decide` each group. `reconcile` refuses the `print` runner (it
+     implements nothing) except with `--dry-run`, and checks the runner once before
+     starting any group.
+  2. Record `{group, base_sha, started_at}` in the plan's `started` list, and rewrite
+     `plan.json`, **before** the agent runs. Deferred groups are recorded in
+     `deferred` with their reason, and the observed `B` as `base_sha`.
+  3. For each `Regenerate`, create a fresh detached worktree of `B` and run the apply
+     transaction for `P_g` (§7 steps 4–9). `--deadline` bounds every agent invocation
+     and verification command, not just the start of new groups.
+  4. Stage and validate the result (§7 step 10) and commit it as a **tree carrier**.
+  5. Scan the report and every blob the carrier adds or changes for the credentials
+     the job holds (§8.7).
+  6. Any failure in steps 3–5 (an internal error, a staging rejection, a credential)
+     replaces the carrier with an empty commit on `B` and an `agent_failed` report
+     carrying only Scripture's own explanation; the loop continues with the next group.
+  7. Emit `plan.json` (`scripture.plan/v1`) with one entry per regenerated group:
      `{group, base_sha, carrier_commit, report}`. The report holds the outcome,
      per-entity status, raw summary and notes, verification results, guard violations,
      cost and turns.
-  5. Emit `bundle.git` containing only the carriers.
+  8. Emit `bundle.git` containing only the carriers.
 
-  Nothing else in the plan is trusted.
+  Nothing else in the plan is trusted. Publish loads it leniently: a malformed entry
+  is dropped with a warning, and an unusable plan or bundle degrades to "no carriers"
+  (exit 5), so non-agent decisions for every group still execute.
 - **Publish**
   1. Fetch `B`, `<prefix>sync/*` and the PR state **itself**.
-  2. Re-run `decide` on its own observations.
+  2. Re-run `decide` on its own observations, for the groups **it** observed (pending
+     at `B`, or with a `sync/*` branch). Plan entries for other groups are ignored.
   3. For a `Regenerate` decision, require all of the following:
      - a plan entry for `g` whose carrier is the tip of the bundle's
        `refs/scripture/carrier/<g'>`;
@@ -377,14 +420,24 @@ runs both in one process. The validator always runs
   6. Every other action (close, label, comment, delete, open, refresh) comes from the
      publisher's own decision and templates. Bodies embed the report's text only in
      sanitised fences (§8.7).
-  7. A group whose plan entry is missing or stale is skipped and reported.
+  7. A `Regenerate` without a plan entry:
+     - if `started` names the group at the same `B`, implement died mid-group: publish
+       records **failure memory** itself (an empty commit on `B`, marker `outcome:
+       "agent_failed"`, a `scripture:failed` PR explaining it), so the agent isn't paid
+       for again until `D_g` changes or `--retry g`;
+     - if `deferred` names it, it is reported as deferred;
+     - if the plan's `base_sha` is `B` (both phases saw the same base), the phases
+       disagreed, typically because the PR changed between the jobs: a warning;
+     - otherwise the plan is stale: skipped, picked up next run.
+
+     All of these leave the group untracked for I9.
   8. `--retry` reaches publish through the publisher's own input (the workflow-dispatch
      value), never through the plan.
   9. Deletions use `git push --force-with-lease=<ref>:<observed> <remote> :<ref>`, and
      only on bot-only `sync/*` branches.
   10. The implement phase exits 0 whenever it wrote a plan. Per-group outcomes travel
-      in the plan. It rewrites `plan.json` after every group, so a timeout still
-      publishes finished work.
+      in the plan. It rewrites `plan.json` before and after every group, so a timeout
+      still publishes finished work and leaves failure memory for the unfinished group.
 
 #### 8.6 Carrier validation
 
@@ -393,10 +446,12 @@ The bundle is imported with `transfer.fsckObjects=true`, capped at twice
 The diff is enumerated as a stream and aborted past 5,000 paths (git-bomb
 protection). Paths are limited to 1,024 bytes and depth 64. All path comparisons
 below are **case-insensitive**, and the carrier tree may not contain two paths that
-collide on a case-insensitive file system. For the carrier tree `T` against
-`base_sha`'s tree `T0`:
+collide on a case-insensitive file system. Paths must be valid UTF-8. For the carrier
+tree `T` against `base_sha`'s tree `T0`:
 
-- No path under the spec root changes except `scripture.lock`.
+- No path under the spec root changes except `scripture.lock`, matched exactly: a case
+  variant of the lock path is a spec edit.
+- An outcome of `printed` is rejected (the print runner implements nothing).
 - **Lock predicate.** Let `L0` be the lock in `T0`, `L1` the lock in `T` (which MUST be
   in canonical bytes), and `D = D_g(base_sha)` with its `P_g`. Then:
   - if `L1`'s bytes equal `L0`'s, the lock is accepted as is;
@@ -422,8 +477,15 @@ collide on a case-insensitive file system. For the carrier tree `T` against
 - They are capped: summary 8 KB, notes 1 KB each.
 - `scripture:state` is neutralised, and bodies are truncated to 60 KB.
 - Before any forge write or artefact upload, both phases scan for the values of the
-  credentials they hold, including base64 `x-access-token:` forms, and abort on a
-  match.
+  credentials they hold (model credentials, forge tokens), including base64
+  `x-access-token:` forms, and abort on a match. Implement scans the report and the
+  raw bytes of every blob a carrier adds or changes (binary files included) before
+  writing the plan or bundle. Publish scans the raw blobs of the commit it pushes, the
+  title, and every body and comment it sends. A scan that can't complete fails closed.
+- Other report fields are never rendered raw: the runner name must be a known runner,
+  the run id must have the run-id shape, verification commands are shown only if they
+  are configured at the base, and guard violations are fenced. In step summaries, every
+  cell is escaped (no line breaks, pipes, HTML, links or mentions).
 
 ### 9. PR mode
 
@@ -439,11 +501,15 @@ Deferred to v0.2 ([ADR-0009](../docs/plan/decisions/0009-trigger-after-merge-wit
 | Shallow clone | `reconcile` exits 2 (`fetch-depth: 0` required); `status`/`diff` warn and mark changes `previous_unavailable` |
 | Spec has load errors | Affected entities are frozen (never removed). While an id may be hidden, every removal is report-only. Groups whose PR covers a now-blocked id are held |
 | Push rejected / PR creation forbidden | Group fails (exit 5). If the branch was pushed, the next run opens its PR without re-running the agent |
-| Plan entry missing, stale or invalid | Publish skips the group and reports it. The next run converges |
+| Plan entry missing, stale or invalid | Publish skips the group and reports it. The next run converges; I9 flags it if it doesn't |
+| Implement killed mid-group (timeout, lost runner) | The `started` record lets publish leave failure memory (a `scripture:failed` PR); no agent re-run until `D_g` changes or `--retry g` |
+| Agent output contains a credential | Discarded in implement; an `agent_failed` PR says so; nothing from it is pushed or uploaded |
+| A bot branch with human commits was squash- or rebase-merged and not deleted | The branch is consumed: deleted when nothing is pending, regenerated otherwise |
+| A PR with human commits was closed unmerged, then the spec changes | Human commits are archived (§8.4), then the group is regenerated |
 | Base moves during a run | Re-fetched before each group; pushes use leases; next run converges |
 | Agent makes no code changes | Lock-only commit (`outcome=no_changes`); the PR says no code changes were necessary |
 
 ## Acceptance criteria
 
-- [ ] Each invariant I1–I8 has a named test ([testing plan](../docs/plan/10-testing.md)).
+- [ ] Each invariant I1–I9 has a named test ([testing plan](../docs/plan/10-testing.md)).
 - [ ] The counterexamples in the [round-1](../docs/plan/reviews/round-1.md) and [round-2](../docs/plan/reviews/round-2.md) reviews are regression tests.

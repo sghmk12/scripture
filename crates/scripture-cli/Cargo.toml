@@ -21,6 +21,7 @@ scripture-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 globset.workspace = true
+memchr.workspace = true
 ignore.workspace = true
 walkdir.workspace = true
 serde.workspace = true

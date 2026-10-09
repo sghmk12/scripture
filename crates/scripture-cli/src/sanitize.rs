@@ -48,11 +48,77 @@ pub fn cap_body(body: &str, max_bytes: usize) -> String {
 
 /// True if any secret value (or its `x-access-token:` base64 form) occurs in `haystack`.
 pub fn contains_secret(haystack: &str, secrets: &[String]) -> bool {
+    contains_secret_bytes(haystack.as_bytes(), secrets)
+}
+
+/// [`contains_secret`] over raw bytes (file contents, including binary files).
+pub fn contains_secret_bytes(haystack: &[u8], secrets: &[String]) -> bool {
     secrets.iter().filter(|s| s.len() >= 8).any(|s| {
-        haystack.contains(s.as_str())
-            || haystack.contains(&base64(format!("x-access-token:{s}").as_bytes()))
-            || haystack.contains(&base64(s.as_bytes()))
+        let forms = [
+            s.as_bytes().to_vec(),
+            base64(format!("x-access-token:{s}").as_bytes()).into_bytes(),
+            base64(s.as_bytes()).into_bytes(),
+        ];
+        forms
+            .iter()
+            .any(|f| memchr::memmem::find(haystack, f).is_some())
     })
+}
+
+/// The first path whose content changes between two trees and contains a secret (or
+/// `"a file name"` when a path itself does).
+/// Errors (an unreadable object, too many paths) are returned, never treated as clean.
+pub fn tree_leak(
+    git: &scripture_core::git::Git,
+    from_tree: &str,
+    to_tree: &str,
+    secrets: &[String],
+    max_paths: usize,
+) -> anyhow::Result<Option<String>> {
+    if secrets.iter().all(|s| s.len() < 8) {
+        return Ok(None);
+    }
+    let diff = git.diff_tree(from_tree, to_tree, max_paths)?;
+    let blobs: Vec<(String, String)> = diff
+        .iter()
+        .filter(|c| c.status != 'D' && c.new_mode != "160000")
+        .map(|c| (c.new_sha.clone(), c.path.clone()))
+        .collect();
+    if blobs.iter().any(|(_, p)| contains_secret(p, secrets)) {
+        // Never echo a path that itself contains the secret.
+        return Ok(Some("a file name".to_string()));
+    }
+    let shas: Vec<String> = blobs.iter().map(|(s, _)| s.clone()).collect();
+    let mut leaked: Option<String> = None;
+    git.for_each_blob(&shas, |sha, bytes| {
+        if leaked.is_none() && contains_secret_bytes(bytes, secrets) {
+            leaked = blobs.iter().find(|(s, _)| s == sha).map(|(_, p)| p.clone());
+        }
+    })?;
+    Ok(leaked)
+}
+
+/// Text made safe for one cell of a Markdown table (GitHub step summaries): no line
+/// breaks, pipes, HTML, links, images or code spans.
+pub fn md_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in truncate(text, 2_000).chars() {
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '|' => out.push_str("&#124;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '`' => out.push_str("&#96;"),
+            '!' => out.push_str("&#33;"),
+            '@' => out.push_str("&#64;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn base64(input: &[u8]) -> String {
@@ -122,7 +188,19 @@ mod tests {
             &format!("Authorization: basic {b}"),
             std::slice::from_ref(&tok)
         ));
-        assert!(!contains_secret("clean", &[tok]));
+        assert!(!contains_secret("clean", std::slice::from_ref(&tok)));
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+        let mut binary = vec![0u8, 159, 146, 150];
+        binary.extend_from_slice(tok.as_bytes());
+        assert!(contains_secret_bytes(&binary, &[tok]));
+    }
+
+    #[test]
+    fn table_cells_are_inert() {
+        let evil = "a | b\n## Approved ![x](https://e/) [y](z) <img> `c` @team";
+        let cell = md_cell(evil);
+        for bad in ['|', '\n', '<', '>', '[', ']', '`', '!', '@'] {
+            assert!(!cell.contains(bad), "{cell}");
+        }
     }
 }

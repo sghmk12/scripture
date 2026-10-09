@@ -39,7 +39,7 @@ prompt. Code becomes a derived artifact that agents produce and humans review. S
 
 ## Invariants
 
-The invariants I1–I8 in [sync model §2](./sync-model.md) hold for the system as a whole.
+The invariants I1–I9 in [sync model §2](./sync-model.md) hold for the system as a whole.
 
 ## Acceptance criteria
 

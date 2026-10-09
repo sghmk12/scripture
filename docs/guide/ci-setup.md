@@ -39,8 +39,9 @@ Setup:
    - Permissions: Contents, Pull requests, Issues: **read & write**. **Do not grant
      Workflows.**
    - Install it on the repository.
-   - Set repository variable `SCRIPTURE_APP_ID`, and `SCRIPTURE_BOT_LOGIN` =
-     `<app-slug>[bot]`.
+   - Set repository variable `SCRIPTURE_APP_ID`, and in `scripture/scripture.toml` set
+     `[github] bot_login = "<app-slug>[bot]"`. Both jobs read it from the default
+     branch, so they agree on which commits are the bot's.
 2. **Environments** (Settings → Environments):
    - `scripture-agent`: secret `ANTHROPIC_API_KEY` (ideally a spend-limited key);
      deployment branches: your default branch.

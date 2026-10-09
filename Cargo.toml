@@ -16,6 +16,7 @@ scripture-core = { path = "crates/scripture-core", version = "0.1.0" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 globset = "0.4"
+memchr = "2"
 ignore = "0.4"
 indexmap = "2.14"
 pulldown-cmark = { version = "0.13", default-features = false }

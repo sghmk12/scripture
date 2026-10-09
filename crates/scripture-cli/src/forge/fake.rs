@@ -35,6 +35,7 @@ impl Default for PullRequest {
             number: 0,
             url: String::new(),
             head: String::new(),
+            head_sha: String::new(),
             base: String::new(),
             title: String::new(),
             body: String::new(),
@@ -206,8 +207,9 @@ impl Forge for FakeForge {
         Ok(())
     }
 
-    fn user_id(&self, _login: &str) -> anyhow::Result<Option<u64>> {
-        Ok(Some(4242))
+    fn user_id(&self, login: &str) -> anyhow::Result<Option<u64>> {
+        // Logins containing "missing" don't exist (tests of strict identity resolution).
+        Ok((!login.contains("missing")).then_some(4242))
     }
 
     fn file_url(&self, rev: &str, path: &str) -> String {

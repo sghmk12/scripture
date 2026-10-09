@@ -116,6 +116,50 @@ pub fn agent_env(cfg: &AgentConfig) -> Env {
     })
 }
 
+/// Forge token variables (never passed to agents or verification).
+const FORGE_TOKENS: &[&str] = &[
+    "SCRIPTURE_GITHUB_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+];
+
+fn looks_secret(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+}
+
+/// Values of every credential this process holds: model credentials (as passed to
+/// agents) and forge tokens. Outgoing artefacts, pushes and PR text are scanned for
+/// them (sync model §8.7). Only secret-looking names count, so paths and regions in
+/// `credential_env` don't cause false positives.
+pub fn secret_values(cfg: &AgentConfig) -> Vec<String> {
+    let mut out: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| {
+            FORGE_TOKENS.contains(&k.as_str())
+                || (looks_secret(k)
+                    && matches(k, CREDENTIALS, CREDENTIAL_PREFIXES, &cfg.credential_env))
+        })
+        .map(|(_, v)| v)
+        .filter(|v| v.len() >= 8)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +209,18 @@ mod tests {
             Some("sk-test")
         );
         assert!(a.names().contains(&"ANTHROPIC_API_KEY".to_string()));
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("ANTHROPIC_API_KEY", "sk-test-0123456789");
+            std::env::set_var("GITHUB_TOKEN", "ghs-test-0123456789");
+            std::env::set_var("CLAUDE_CODE_SCRATCH_DIR", "/not/a/secret/path");
+        }
+        let secrets = secret_values(&cfg);
+        assert!(secrets.contains(&"sk-test-0123456789".to_string()));
+        assert!(secrets.contains(&"ghs-test-0123456789".to_string()));
+        assert!(
+            !secrets.iter().any(|s| s.contains("/not/a/secret")),
+            "credential-prefixed names that don't look secret aren't scanned for"
+        );
     }
 }

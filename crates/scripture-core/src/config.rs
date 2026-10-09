@@ -283,9 +283,16 @@ pub struct GithubConfig {
     pub reviewers: Vec<String>,
     pub bot_name: String,
     pub bot_email: String,
+    /// The GitHub App's bot login (`<slug>[bot]`). When set, both reconcile phases
+    /// resolve it to `<id>+<login>@users.noreply.github.com` and use that identity
+    /// instead of `bot_name`/`bot_email`; failing to resolve it is an error.
+    pub bot_login: String,
     pub max_groups_per_run: u32,
     pub max_regenerations: u32,
     pub max_diff_bytes: u64,
+    /// A group with pending changes that hasn't reached a tracked state (sync model I9)
+    /// for this long fails `publish`. 0 disables the check.
+    pub stale_after_hours: u32,
 }
 
 impl Default for GithubConfig {
@@ -297,9 +304,11 @@ impl Default for GithubConfig {
             reviewers: Vec::new(),
             bot_name: "github-actions[bot]".into(),
             bot_email: "41898282+github-actions[bot]@users.noreply.github.com".into(),
+            bot_login: String::new(),
             max_groups_per_run: 5,
             max_regenerations: 2,
             max_diff_bytes: 20_000_000,
+            stale_after_hours: 24,
         }
     }
 }

@@ -303,9 +303,11 @@ labels = ["scripture"]
 reviewers = []
 bot_name = "github-actions[bot]"
 bot_email = "41898282+github-actions[bot]@users.noreply.github.com"
+bot_login = ""                     # GitHub App mode: "<app-slug>[bot]"; overrides bot_name/bot_email
 max_groups_per_run = 5
 max_regenerations = 2
 max_diff_bytes = 20000000
+stale_after_hours = 24             # publish fails for groups stuck untracked this long (0: off)
 ```
 
 `requires`, when set, MUST be satisfied by the running Scripture version (exit 2

@@ -4,3 +4,4 @@
 *.pending-snap
 *.snap.new
 .DS_Store
+/.claude/worktrees/

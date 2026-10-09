@@ -2,7 +2,7 @@
 
 > **The normative sync semantics live in the spec graph:
 > [`scripture/sync-model.md`](../../scripture/sync-model.md)** (kind `contract`), which
-> covers invariants I1–I8, pending computation, `apply`, reconcile, publish and failure
+> covers invariants I1–I9, pending computation, `apply`, reconcile, publish and failure
 > modes. This page explains the shape of the design.
 
 ## The core idea

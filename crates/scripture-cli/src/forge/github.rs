@@ -331,6 +331,11 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             .and_then(|u| u.as_str())
             .unwrap_or_default()
             .to_string(),
+        head_sha: v
+            .pointer("/head/sha")
+            .and_then(|u| u.as_str())
+            .unwrap_or_default()
+            .to_string(),
         base: v
             .pointer("/base/ref")
             .and_then(|u| u.as_str())

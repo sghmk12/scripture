@@ -292,7 +292,12 @@ pub fn observe(
         }
         _ => None,
     };
-    let marker = tip_marker.or_else(|| open_pr.as_ref().and_then(|p| marker::from_body(&p.body)));
+    let marker = tip_marker.or_else(|| {
+        open_pr
+            .as_ref()
+            .and_then(|p| marker::from_body(&p.body))
+            .filter(|m| m.group == group)
+    });
     let desired = base.desired(group);
     let conflicts = match (&tip, &open_pr) {
         (Some(t), Some(_)) if !human && marker.as_ref().is_some_and(|m| m.desired == desired) => {

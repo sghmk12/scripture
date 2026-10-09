@@ -369,6 +369,9 @@ pub fn lock_entry_for(e: &Entity, previous: Option<&LockEntry>) -> LockEntry {
     }
 }
 
+/// The most code hints a lock entry keeps (the publisher enforces the same cap).
+pub const MAX_CODE_HINTS: usize = 100;
+
 /// Applies one change to the lock (sync model I3). `code` hints, if any, are merged.
 pub fn record(lock: &mut Lockfile, ws: &Workspace, change: &Change, code: &[String]) {
     match &change.kind {
@@ -387,6 +390,8 @@ pub fn record(lock: &mut Lockfile, ws: &Workspace, change: &Change, code: &[Stri
                     }
                 }
                 entry.code.sort();
+                entry.code.dedup();
+                entry.code.truncate(MAX_CODE_HINTS);
                 lock.set(change.id.as_str(), entry);
             }
         }
@@ -640,5 +645,27 @@ mod tests {
             vec!["src/extra.rs", "src/t.rs"]
         );
         assert!(lock.get("old").is_none() && lock.get("gone").is_none());
+    }
+
+    #[test]
+    fn record_caps_merged_code_hints() {
+        let mut lock = locked(&mem(&[(
+            "a.md", "# A
+",
+        )]));
+        lock.entries.get_mut("a").unwrap().code =
+            (0..80).map(|i| format!("src/old{i:03}.rs")).collect();
+        let ws = mem(&[("a.md", "# A, edited\n")]);
+        let r = pending(&ws, &lock, &NoBlobs);
+        let new: Vec<String> = (0..80).map(|i| format!("src/new{i:03}.rs")).collect();
+        for c in &r.changes {
+            record(&mut lock, &ws, c, &new);
+        }
+        let code = &lock.get("a").unwrap().code;
+        assert_eq!(code.len(), MAX_CODE_HINTS);
+        assert!(
+            code.windows(2).all(|w| w[0] < w[1]),
+            "sorted and deduplicated"
+        );
     }
 }

@@ -253,10 +253,18 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
         let hint = input.runner.report_hint(input.run, 1);
         plan::batches(&full_plan, &hint, cfg.agent.max_prompt_bytes)
     };
+    // Paths the agent changed, recorded after every invocation (before verification can
+    // touch anything), so outputs of verification commands are never committed.
+    let mut agent_changed: BTreeSet<String> = BTreeSet::new();
+    let bounded = |t: Duration| match input.deadline {
+        Some(d) => t.min(d.saturating_duration_since(Instant::now())),
+        None => t,
+    };
     let invoke = |prompt: String,
                   attempt: u32,
                   events: &mut dyn FnMut(AgentEvent),
-                  report: &mut RunReport|
+                  report: &mut RunReport,
+                  agent_changed: &mut BTreeSet<String>|
      -> anyhow::Result<crate::agent::AgentOutcome> {
         let req = AgentRequest {
             workdir: ws.roots.code_root.clone(),
@@ -265,7 +273,7 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
             run: input.run,
             attempt,
             env: agent_env.clone(),
-            timeout,
+            timeout: bounded(timeout),
             verify_commands: if input.verify {
                 cfg.verify.commands.clone()
             } else {
@@ -277,6 +285,7 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
         report
             .violations
             .extend(guard::restore(&hardened, &snap, &globs, &reverted)?);
+        agent_changed.extend(guard::changed_paths(&hardened, &pre, &spec_prefix)?);
         report.turns += outcome.turns.unwrap_or(0);
         report.cost_usd += outcome.cost_usd.unwrap_or(0.0);
         Ok(outcome)
@@ -296,7 +305,13 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
         attempt += 1;
         let hint = input.runner.report_hint(input.run, attempt);
         let prompt = plan::render_prompt(batch, &hint);
-        let outcome = invoke(prompt, attempt, &mut events, &mut report)?;
+        let outcome = invoke(
+            prompt,
+            attempt,
+            &mut events,
+            &mut report,
+            &mut agent_changed,
+        )?;
         if !outcome.success {
             agent_failed = true;
             report.error = outcome.error.clone();
@@ -325,7 +340,7 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
                 &cfg.verify.commands,
                 &ws.roots.code_root,
                 &verify_env,
-                verify_timeout,
+                bounded(verify_timeout),
                 &mut verify_log,
             );
             report
@@ -358,7 +373,13 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
             let hint = input.runner.report_hint(input.run, attempt);
             let prompt =
                 plan::render_fix_prompt(batch, &hint, &failure.command, &failure.output_tail);
-            let outcome = invoke(prompt, attempt, &mut events, &mut report)?;
+            let outcome = invoke(
+                prompt,
+                attempt,
+                &mut events,
+                &mut report,
+                &mut agent_changed,
+            )?;
             if !outcome.success {
                 agent_failed = true;
                 report.error = outcome.error.clone();
@@ -387,7 +408,11 @@ pub fn run(input: TxInput<'_>) -> anyhow::Result<TxResult> {
     }
     let _ = no_report;
 
-    let changed = guard::changed_paths(&hardened, &pre, &spec_prefix)?;
+    // What still differs, restricted to what the agent changed, never protected paths.
+    let changed: BTreeSet<String> = guard::changed_paths(&hardened, &pre, &spec_prefix)?
+        .into_iter()
+        .filter(|p| agent_changed.contains(p) && !globs.is_match(p))
+        .collect();
     report.changed_files = changed.iter().cloned().collect();
     report.outcome = if input.runner_kind == RunnerKind::Print {
         Outcome::Printed
@@ -510,14 +535,80 @@ pub fn commit_message(changes: &[Change], run_id: &str) -> String {
     msg
 }
 
-/// Stages the agent's change set, the lock and the author's pre-existing spec edits.
-pub fn stage(git: &Git, tx: &TxResult, lock_repo_path: &str) -> anyhow::Result<()> {
+/// Stages the agent's change set, the lock and the author's pre-existing spec edits,
+/// then validates the staged tree against HEAD like the publisher validates carriers
+/// (sync model §8.6): no protected paths, no spec edits beyond the lock and the
+/// author's own, no symlinks, gitlinks or `.git` components. On failure everything is
+/// unstaged again. `git` must be hardened.
+pub fn stage(
+    git: &Git,
+    tx: &TxResult,
+    loaded: &Loaded,
+    lock_repo_path: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        git.is_hardened(),
+        "staging after an agent needs a hardened git"
+    );
     let mut paths: Vec<String> = tx.changed.iter().cloned().collect();
     paths.push(lock_repo_path.to_string());
     paths.extend(tx.pre_dirty_spec.iter().cloned());
     paths.sort();
     paths.dedup();
     git.add_paths(&paths).context("git add failed")?;
+    if let Err(why) = validate_staged(git, tx, loaded, lock_repo_path) {
+        let _ = git.run(&["reset", "-q"]);
+        return Err(crate::exit::fail(
+            crate::exit::AGENT,
+            format!("refusing to commit the agent's changes: {why}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_staged(
+    git: &Git,
+    tx: &TxResult,
+    loaded: &Loaded,
+    lock_repo_path: &str,
+) -> Result<(), String> {
+    let spec_prefix = &loaded.ws.roots.spec_prefix;
+    let globs = guard::protected_globs(&loaded.ws.config).map_err(|e| e.to_string())?;
+    let index = git.write_tree().map_err(|e| e.to_string())?;
+    let head = match git.head().map_err(|e| e.to_string())? {
+        Some(_) => git.tree_of("HEAD").map_err(|e| e.to_string())?,
+        // An unborn branch: compare against the empty tree.
+        None => "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
+    };
+    let diff = git
+        .diff_tree(&head, &index, crate::reconcile::publish::MAX_CHANGED_FILES)
+        .map_err(|e| e.to_string())?;
+    let allowed_spec: BTreeSet<&str> = tx
+        .pre_dirty_spec
+        .iter()
+        .map(String::as_str)
+        .chain([lock_repo_path])
+        .collect();
+    for ch in &diff {
+        if ch.path.contains('\u{FFFD}') {
+            return Err(format!("{} is not valid UTF-8", ch.path));
+        }
+        if ch.path.split('/').any(|c| {
+            let l = c.to_ascii_lowercase();
+            l == ".git" || l.starts_with(".git~") || l.starts_with("git~")
+        }) {
+            return Err(format!("forbidden path component in {}", ch.path));
+        }
+        if ch.new_mode == "120000" || ch.new_mode == "160000" {
+            return Err(format!("{} would become a symlink or gitlink", ch.path));
+        }
+        if guard::in_prefix(&ch.path, spec_prefix) && !allowed_spec.contains(ch.path.as_str()) {
+            return Err(format!("{} is a spec file", ch.path));
+        }
+        if globs.is_match(&ch.path) {
+            return Err(format!("{} is a protected path", ch.path));
+        }
+    }
     Ok(())
 }
 

@@ -86,6 +86,14 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
     let pr = o.open_pr.as_ref();
     let force = o.retry || pr.is_some_and(|p| p.labels.iter().any(|l| l == LABEL_REGENERATE));
     let m = o.marker.as_ref();
+    // A branch whose tip was merged (squash, rebase or merge commit) is consumed: its
+    // content reached the base, so its commits are no longer human work to protect.
+    let consumed = pr.is_none()
+        && o.branch_tip
+            .as_deref()
+            .is_some_and(|t| o.closed.iter().any(|p| p.merged && p.head_sha == t));
+    let human = o.human && !consumed;
+    let ahead = o.ahead && !consumed;
 
     if let Some(m) = m
         && m.desired.keys().any(|id| o.blocked.contains(id))
@@ -94,18 +102,19 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
         return Decision::Hold("the PR covers entities that now have errors".into());
     }
     if o.desired.is_empty() {
-        return match (pr, o.human, o.branch_tip.is_some()) {
+        return match (pr, human, o.branch_tip.is_some()) {
             (Some(_), false, _) => Decision::Close,
             (Some(_), true, _) => {
                 Decision::Hold("nothing pending, but the branch has human commits".into())
             }
             (None, false, true) => Decision::DeleteBranch,
+            // Unmerged human commits without a PR are left alone until there is work.
             _ => Decision::Nothing("nothing pending".into()),
         };
     }
     let matches_desired = m.is_some_and(|m| m.desired == o.desired);
     if pr.is_some() && matches_desired && !force {
-        if !o.human && o.conflicts {
+        if !human && o.conflicts {
             return if m.is_some_and(|m| m.regenerations < max_regenerations) {
                 Decision::Regenerate {
                     cause: Cause::Conflict,
@@ -117,19 +126,22 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
         }
         return Decision::Refresh;
     }
-    if o.human && !force {
+    // Hold only where a PR can carry the label and the explanation (sync model I9).
+    if human && !force && pr.is_some() {
         return Decision::Hold("the spec moved on, but the branch has human commits".into());
     }
     if pr.is_none() && !o.retry {
         if let Some(last) = o.closed.iter().find(|p| {
-            !p.merged && super::marker::from_body(&p.body).is_some_and(|m| m.closed_by.is_none())
+            !p.merged
+                && super::marker::from_body(&p.body)
+                    .is_some_and(|m| m.group == o.group && m.closed_by.is_none())
         }) && super::marker::from_body(&last.body).is_some_and(|lm| lm.desired == o.desired)
         {
             return Decision::Nothing(
                 "a reviewer closed the PR for exactly this spec state".into(),
             );
         }
-        if o.branch_tip.is_some() && !o.human && o.ahead && matches_desired {
+        if o.branch_tip.is_some() && !human && ahead && matches_desired {
             return Decision::OpenPr;
         }
     }
@@ -139,7 +151,8 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
         } else {
             Cause::SpecChanged
         },
-        archive: o.human && force,
+        // Unmerged human commits are archived before the branch is rewritten (I6).
+        archive: human,
     }
 }
 
@@ -172,6 +185,7 @@ mod tests {
             number: 1,
             url: String::new(),
             head: "scripture/sync/g".into(),
+            head_sha: "t".into(),
             base: "main".into(),
             title: String::new(),
             body,
@@ -378,5 +392,118 @@ mod tests {
             ..base()
         };
         assert!(decide(&o, 2).needs_agent());
+    }
+
+    #[test]
+    fn a_merged_branch_is_consumed_even_with_human_commits() {
+        // A reviewer fixed the bot branch, then squash-merged it; the branch survived.
+        let merged = pr(&[], marker(&desired('a'), 0, None).body(), false, true);
+        let o = Observation {
+            branch_tip: Some("t".into()),
+            ahead: true,
+            human: true,
+            closed: vec![merged.clone()],
+            desired: desired('b'),
+            ..base()
+        };
+        assert_eq!(
+            decide(&o, 2),
+            Decision::Regenerate {
+                cause: Cause::SpecChanged,
+                archive: false
+            }
+        );
+        let o = Observation {
+            desired: BTreeMap::new(),
+            ..o
+        };
+        assert_eq!(decide(&o, 2), Decision::DeleteBranch);
+        // Bot-only, merged, same desired state (e.g. entities skipped): not reopened.
+        let o = Observation {
+            branch_tip: Some("t".into()),
+            ahead: true,
+            closed: vec![merged],
+            marker: Some(marker(&desired('a'), 0, None)),
+            ..base()
+        };
+        assert!(decide(&o, 2).needs_agent(), "{:?}", decide(&o, 2));
+    }
+
+    #[test]
+    fn human_work_without_a_pr_is_archived_then_regenerated() {
+        let o = Observation {
+            branch_tip: Some("t".into()),
+            ahead: true,
+            human: true,
+            ..base()
+        };
+        assert_eq!(
+            decide(&o, 2),
+            Decision::Regenerate {
+                cause: Cause::SpecChanged,
+                archive: true
+            }
+        );
+    }
+
+    #[test]
+    fn markers_of_other_groups_are_not_rejection_memory() {
+        let mut other = marker(&desired('a'), 0, None);
+        other.group = "elsewhere".into();
+        let o = Observation {
+            closed: vec![pr(&[], other.body(), false, false)],
+            ..base()
+        };
+        assert!(decide(&o, 2).needs_agent());
+    }
+
+    #[test]
+    fn hold_always_has_a_pr_to_carry_it() {
+        let bools = [false, true];
+        for open in bools {
+            for human in bools {
+                for ahead in bools {
+                    for conflicts in bools {
+                        for retry in bools {
+                            for empty in bools {
+                                for marker_state in 0..3 {
+                                    for blocked in bools {
+                                        let m = match marker_state {
+                                            0 => None,
+                                            1 => Some(marker(&desired('a'), 2, None)),
+                                            _ => Some(marker(&desired('z'), 0, None)),
+                                        };
+                                        let o = Observation {
+                                            desired: if empty {
+                                                BTreeMap::new()
+                                            } else {
+                                                desired('a')
+                                            },
+                                            blocked: if blocked {
+                                                ["g/a".to_string()].into()
+                                            } else {
+                                                BTreeSet::new()
+                                            },
+                                            branch_tip: Some("x".into()),
+                                            ahead,
+                                            human,
+                                            open_pr: open
+                                                .then(|| pr(&[], String::new(), true, false)),
+                                            marker: m,
+                                            conflicts,
+                                            retry,
+                                            ..base()
+                                        };
+                                        if let Decision::Hold(why) = decide(&o, 2) {
+                                            assert!(open, "Hold without a PR ({why}): {o:?}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

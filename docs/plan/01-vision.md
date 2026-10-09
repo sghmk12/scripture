@@ -60,7 +60,7 @@ Why object-oriented? Because it gives both humans and agents **bounded context**
 | G1 | A spec format that is plain, GitHub-renderable Markdown with minimal frontmatter, and models systems in OO terms. |
 | G2 | One portable binary (`scripture`) that works in any language's codebase: init, scaffold, validate, inspect, diff, apply. |
 | G3 | Deterministic, idempotent spec→code sync tracked in a committed lock file. |
-| G4 | CI automation that opens and updates implementation PRs when spec changes land on the default branch, or, opt-in, on a labelled spec PR. |
+| G4 | CI automation that opens and updates implementation PRs when spec changes land on the default branch. An opt-in labelled-spec-PR mode follows in v0.2 ([ADR-0009](decisions/0009-trigger-after-merge-with-opt-in-pr-mode.md)). |
 | G5 | A native desktop app that renders and navigates the spec graph, with backlinks, a graph view, diagnostics and pending changes. |
 | G6 | Agent-agnostic execution: Claude Code first-class; any CLI agent pluggable via configuration. |
 | G7 | An open-source project that is easy to contribute to: clear architecture, fast tests, CI gates, and maintainer-approved merges. |

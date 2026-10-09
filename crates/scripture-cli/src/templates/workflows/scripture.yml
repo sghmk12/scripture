@@ -4,7 +4,7 @@
 #      install it on this repo; set repository variable SCRIPTURE_APP_ID.
 #   2. Environment "scripture-agent": secret ANTHROPIC_API_KEY (deployment branches: default branch).
 #   3. Environment "scripture-publish": secret SCRIPTURE_APP_PRIVATE_KEY (deployment branches: default branch).
-#   4. Repository variable SCRIPTURE_BOT_LOGIN = "<your-app-slug>[bot]" (both jobs must agree on the bot identity).
+#   4. In scripture.toml, set `[github] bot_login = "<your-app-slug>[bot]"` (both jobs read it from the base branch).
 #   Don't restore Actions caches in other privileged workflows on the default branch (docs/plan/09-security.md T16).
 #   (Private repos on GitHub Free can't use environments: move the secrets to repository secrets
 #    and delete the `environment:` lines.)
@@ -18,6 +18,10 @@ on:
       retry:
         description: "Groups to retry (space-separated)"
         default: ""
+      allow-large:
+        description: "Let this run exceed sync.max_changes"
+        type: boolean
+        default: false
   schedule:
     - cron: "17 6 * * *" # safety net; reconcile is idempotent
 permissions: {}
@@ -45,7 +49,7 @@ jobs:
         with:
           command: reconcile --phase implement --deadline 120m
           retry: ${{ inputs.retry }}
-          bot-login: ${{ vars.SCRIPTURE_BOT_LOGIN }}
+          allow-large: ${{ inputs.allow-large }}
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
   publish:
     needs: implement
@@ -70,5 +74,4 @@ jobs:
         with:
           command: publish
           retry: ${{ inputs.retry }}
-          bot-login: ${{ steps.app.outputs.app-slug }}[bot]
           github-token: ${{ steps.app.outputs.token }}

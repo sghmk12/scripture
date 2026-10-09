@@ -160,6 +160,28 @@ pub fn run(ctx: &Ctx, args: ApplyArgs) -> anyhow::Result<u8> {
         }
     }
 
+    // Committing happens with hardened git (no global config, hooks or signing), so the
+    // identity is read now, before any agent runs.
+    let identity = if args.commit || args.pr {
+        let get = |key: &str| {
+            git.run(&["config", "--get", key])
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        match (get("user.name"), get("user.email")) {
+            (Some(n), Some(e)) => Some((n, e)),
+            _ => {
+                return Err(fail(
+                    USAGE,
+                    "--commit/--pr need git user.name and user.email to be configured",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     let branch = if args.pr || args.branch.is_some() {
         let name = args.branch.clone().unwrap_or_else(|| {
             let first = sel
@@ -262,16 +284,26 @@ pub fn run(ctx: &Ctx, args: ApplyArgs) -> anyhow::Result<u8> {
         Outcome::Implemented | Outcome::NoChanges | Outcome::VerifyFailed
     );
     if (args.commit || args.pr) && committable {
+        let hardened = git.hardened(&run.path.join("empty-hooks"));
+        let start = hardened
+            .head()
+            .code(FORGE)?
+            .ok_or_else(|| fail(USAGE, "--commit/--pr need at least one commit"))?;
         let lock_rel = loaded.ws.repo_path(scripture_core::lock::LOCK_FILE);
-        transaction::stage(&git, &tx, &lock_rel)?;
+        transaction::stage(&hardened, &tx, &loaded, &lock_rel)?;
         let all: Vec<Change> = sel
             .actionable
             .iter()
             .chain(sel.cosmetic.iter())
             .cloned()
             .collect();
-        let sha = git
-            .commit(&transaction::commit_message(&all, &run.id), None, false)
+        let (name, email) = identity.as_ref().expect("read above");
+        let sha = hardened
+            .commit(
+                &transaction::commit_message(&all, &run.id),
+                Some((name, email)),
+                false,
+            )
             .code(FORGE)?;
         anstream::eprintln!(
             "{} {}",
@@ -281,7 +313,8 @@ pub fn run(ctx: &Ctx, args: ApplyArgs) -> anyhow::Result<u8> {
         if let Some(branch) = &branch
             && args.pr
         {
-            let url = crate::forge::open_apply_pr(&git, &loaded, branch, &all, r).code(FORGE)?;
+            let url = crate::forge::open_apply_pr(&hardened, &loaded, branch, &start, &all, r)
+                .code(FORGE)?;
             anstream::eprintln!("{} {url}", paint(GREEN, "opened"));
         }
     }
