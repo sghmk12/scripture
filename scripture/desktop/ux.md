@@ -40,7 +40,8 @@ spike gate are in [docs/plan/07](../../docs/plan/07-desktop-gui.md).
 ### Navigation
 
 History holds `(id, anchor)` locations: back/forward, at most 200 entries. Shortcuts
-are ⌘[ / ⌘] (Alt+←/→ elsewhere) and mouse buttons 4/5.
+are ⌘[ / ⌘] (Alt+←/→ elsewhere) and mouse buttons 4/5. ⌘1 / ⌘2 / ⌘3 switch between
+Docs, Graph and Changes, and ⌘R or F5 forces a reload.
 
 | Link class | Action |
 |------------|--------|
@@ -48,7 +49,7 @@ are ⌘[ / ⌘] (Alt+←/→ elsewhere) and mouse buttons 4/5.
 | Anchor | Scroll within the entity |
 | File link | Open in the configured editor (`{path}`, `{line}` template), else the OS handler |
 | External | Open in the default browser |
-| Broken | No-op; tooltip with the reason |
+| Broken | Rendered struck through, with the reason as a tooltip; a click only shows the reason in a toast |
 
 Anchors use the same GitHub-compatible slugs as validation (spec format §3.2).
 

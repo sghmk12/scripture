@@ -23,8 +23,9 @@ The Docs-mode page for one entity.
 - **Navigation through link hooks.** For each displayed entity, the app calls
   `link_hooks_clear()`, then `add_link_hook(dest)` for the **raw destination** of every
   entity, file or broken link that the core resolved. After rendering, a hook that
-  fired is mapped back to its resolved target: navigate, open, or no-op with a
-  tooltip. External URLs are left to egui.
+  fired is mapped back to its resolved target: navigate, open, or (for a broken
+  link) a toast with the reason. Broken links render struck through with the reason
+  as a tooltip. External URLs are left to egui.
 - **Anchors.** Heading lines in the rendered copy get `{#<github-slug>}` attributes
   from the core slugger, so `enable_scroll_to_heading` scrolls to them.
 - **Images.** Relative image destinations are rewritten to `file://` URIs under the
@@ -35,4 +36,4 @@ The Docs-mode page for one entity.
 ## Acceptance criteria
 
 - [ ] Clicking a relative link to another entity navigates in-app and pushes history.
-- [ ] Clicking a code link opens the file with the OS handler; clicking a broken link does nothing.
+- [ ] Clicking a code link opens the file with the OS handler; clicking a broken link only shows its reason.
