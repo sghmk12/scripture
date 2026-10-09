@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/scripture-core", "crates/scripture-cli", "crates/scripture-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/sghmk12/scripture"
+homepage = "https://github.com/sghmk12/scripture"
+authors = ["Scripture contributors"]
+
+[workspace.dependencies]
+scripture-core = { path = "crates/scripture-core", version = "0.1.0" }
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+globset = "0.4"
+ignore = "0.4"
+indexmap = "2.14"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde-saphyr = "1.3"
+sha1 = "0.11"
+similar = { version = "3.2", features = ["text", "inline"] }
+thiserror = "2.0"
+toml = "1.1"
+walkdir = "2.5"
+unicode-normalization = "0.1"
+semver = "1.0"
+# dev
+tempfile = "3.27"
+insta = "1.49"
+assert_cmd = "2.2"
+predicates = "3.1"
+proptest = "1.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 1

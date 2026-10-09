@@ -1,0 +1,30 @@
+[package]
+name = "scripture-core"
+description = "The Scripture spec model: parsing, graph, validation, lock, status, diff and agent prompts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+globset.workspace = true
+indexmap.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha1.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+unicode-normalization.workspace = true
+semver.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
