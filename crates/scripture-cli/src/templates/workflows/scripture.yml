@@ -1,0 +1,74 @@
+# Scripture reconcile, secure mode: the agent runs in a job with NO write token.
+# Setup (docs/guide/ci-setup.md):
+#   1. Create a GitHub App (Contents, Pull requests, Issues: read & write; NOT Workflows),
+#      install it on this repo; set repository variable SCRIPTURE_APP_ID.
+#   2. Environment "scripture-agent": secret ANTHROPIC_API_KEY (deployment branches: default branch).
+#   3. Environment "scripture-publish": secret SCRIPTURE_APP_PRIVATE_KEY (deployment branches: default branch).
+#   4. Repository variable SCRIPTURE_BOT_LOGIN = "<your-app-slug>[bot]" (both jobs must agree on the bot identity).
+#   Don't restore Actions caches in other privileged workflows on the default branch (docs/plan/09-security.md T16).
+#   (Private repos on GitHub Free can't use environments: move the secrets to repository secrets
+#    and delete the `environment:` lines.)
+name: scripture
+on:
+  push:
+    branches: [{{base}}]
+    paths: ["{{spec_dir}}/**"]
+  workflow_dispatch:
+    inputs:
+      retry:
+        description: "Groups to retry (space-separated)"
+        default: ""
+  schedule:
+    - cron: "17 6 * * *" # safety net; reconcile is idempotent
+permissions: {}
+concurrency:
+  group: scripture-reconcile
+  cancel-in-progress: false
+jobs:
+  implement:
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    environment: scripture-agent
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Set up your toolchain and dependencies here so `verify.commands` can run, e.g.:
+      # - uses: actions/setup-node@<sha>
+      # - run: npm ci
+      - uses: sghmk12/scripture@{{action_ref}}
+        with:
+          command: reconcile --phase implement --deadline 120m
+          retry: ${{ inputs.retry }}
+          bot-login: ${{ vars.SCRIPTURE_BOT_LOGIN }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+  publish:
+    needs: implement
+    # Publish even when implement failed or timed out, so failures are recorded.
+    if: ${{ !cancelled() && needs.implement.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: scripture-publish
+    permissions:
+      contents: read
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.SCRIPTURE_APP_ID }}
+          private-key: ${{ secrets.SCRIPTURE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: sghmk12/scripture@{{action_ref}}
+        with:
+          command: publish
+          retry: ${{ inputs.retry }}
+          bot-login: ${{ steps.app.outputs.app-slug }}[bot]
+          github-token: ${{ steps.app.outputs.token }}

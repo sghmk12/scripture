@@ -1,0 +1,465 @@
+//! `scripture reconcile`: the implement phase, and the all-in-one mode (sync model §8).
+
+pub mod body;
+pub mod decide;
+pub mod marker;
+pub mod observe;
+pub mod plan_file;
+pub mod publish;
+
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use scripture_core::git::Git;
+
+use self::decide::{Observation, decide};
+use self::observe::{BaseState, TempWorktree, branch_groups, fetch, observe};
+use self::plan_file::{BUNDLE_FILE, CARRIER_REF, PLAN_FILE, PlanFile, PlanGroup, SCHEMA};
+use crate::agent::runner_for;
+use crate::cli::{Phase, ReconcileArgs};
+use crate::ctx::{Ctx, load_at};
+use crate::exit::{FORGE, OK, USAGE, WithCode, fail};
+use crate::forge::{Forge, forge_from_env};
+use crate::output::{BOLD, DIM, paint};
+use crate::rundir::{RunDir, new_run_id};
+use crate::transaction::{self, TxInput};
+
+/// The bot identity (name, email). `SCRIPTURE_BOT_LOGIN` (e.g. `my-app[bot]`) is
+/// resolved through the forge to `<id>+<login>@users.noreply.github.com`.
+pub fn bot_identity(cfg: &scripture_core::Config, forge: &dyn Forge) -> (String, String) {
+    if let Ok(login) = std::env::var("SCRIPTURE_BOT_LOGIN")
+        && !login.trim().is_empty()
+        && let Ok(Some(id)) = forge.user_id(login.trim())
+    {
+        let login = login.trim().to_string();
+        return (
+            login.clone(),
+            format!("{id}+{login}@users.noreply.github.com"),
+        );
+    }
+    (cfg.github.bot_name.clone(), cfg.github.bot_email.clone())
+}
+
+/// Parses `90s`, `45m`, `2h`, `1h30m`.
+pub fn parse_duration(s: &str) -> anyhow::Result<Duration> {
+    let mut total = 0u64;
+    let mut num = String::new();
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: u64 = num
+            .parse()
+            .map_err(|_| fail(USAGE, format!("invalid duration {s:?}")))?;
+        num.clear();
+        total += match c {
+            's' => n,
+            'm' => n * 60,
+            'h' => n * 3600,
+            _ => {
+                return Err(fail(
+                    USAGE,
+                    format!("invalid duration {s:?} (use s, m or h)"),
+                ));
+            }
+        };
+    }
+    if !num.is_empty() {
+        total += num
+            .parse::<u64>()
+            .map_err(|_| fail(USAGE, format!("invalid duration {s:?}")))?
+            * 60;
+    }
+    Ok(Duration::from_secs(total))
+}
+
+pub fn temp_root() -> PathBuf {
+    std::env::var_os("RUNNER_TEMP")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("scripture-{}", new_run_id()))
+}
+
+/// One row of the run table.
+pub struct Row {
+    pub group: String,
+    pub decision: String,
+    pub detail: String,
+}
+
+pub fn print_table(rows: &[Row], title: &str) {
+    anstream::eprintln!("\n{}", paint(BOLD, title));
+    for r in rows {
+        anstream::eprintln!(
+            "  {:<20} {}  {}",
+            r.group,
+            r.decision,
+            paint(DIM, &r.detail)
+        );
+    }
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY")
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "### {title}\n\n| Group | Decision | Detail |\n|---|---|---|"
+        );
+        for r in rows {
+            let _ = writeln!(
+                f,
+                "| `{}` | {} | {} |",
+                r.group,
+                r.decision.replace('|', "/"),
+                r.detail.replace('|', "/")
+            );
+        }
+        let _ = writeln!(f);
+    }
+}
+
+pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
+    let local = ctx.load()?;
+    let git = local.require_git()?.clone();
+    let cfg = local.ws.config.clone();
+    let prefix = cfg.github.branch_prefix.clone();
+    if prefix.trim().is_empty() {
+        return Err(fail(USAGE, "github.branch_prefix must not be empty"));
+    }
+    if git.is_shallow().unwrap_or(false) {
+        return Err(fail(
+            USAGE,
+            "reconcile needs full history (actions/checkout with fetch-depth: 0)",
+        ));
+    }
+    let (maj, min) = Git::version().unwrap_or((0, 0));
+    if (maj, min) < (2, 38) {
+        return Err(fail(
+            USAGE,
+            format!("git ≥ 2.38 is required (found {maj}.{min})"),
+        ));
+    }
+    let forge = forge_from_env(&git).code(FORGE)?;
+    let base = match args
+        .base
+        .clone()
+        .or_else(|| Some(cfg.github.base.clone()).filter(|b| !b.is_empty()))
+    {
+        Some(b) => b,
+        None => forge.default_branch().code(FORGE)?,
+    };
+    fetch(&git, forge.as_ref(), &args.remote, &base, &prefix).code(FORGE)?;
+    let b_sha = git
+        .rev_parse(&format!("refs/remotes/{}/{base}", args.remote))?
+        .ok_or_else(|| fail(FORGE, format!("{}/{base} not found", args.remote)))?;
+    let (bot_name, bot_email) = bot_identity(&cfg, forge.as_ref());
+    let tmp = temp_root();
+    std::fs::create_dir_all(&tmp)?;
+    let spec_prefix = local.ws.roots.spec_prefix.clone();
+    let base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "base")?;
+    let bcfg = base_state.config().clone();
+
+    let mut groups: BTreeSet<String> = base_state.groups();
+    groups.extend(branch_groups(&git, &args.remote, &prefix)?.into_keys());
+    if !args.groups.is_empty() {
+        groups.retain(|g| args.groups.contains(g));
+    }
+    let retry: BTreeSet<String> = args
+        .retry
+        .iter()
+        .filter(|r| !r.is_empty())
+        .cloned()
+        .collect();
+
+    // Observe everything first, then order (sync model §8.3).
+    let mut observed: Vec<Observation> = Vec::new();
+    for g in &groups {
+        let (o, _) = observe(
+            &git,
+            forge.as_ref(),
+            &base_state,
+            &args.remote,
+            g,
+            &bot_email,
+            retry.contains(g),
+        )
+        .code(FORGE)?;
+        observed.push(o);
+    }
+    observed.sort_by(|a, b| {
+        let key = |o: &Observation| {
+            (
+                o.open_pr.is_some(),
+                o.marker
+                    .as_ref()
+                    .map(|m| m.attempted_at.clone())
+                    .unwrap_or_default(),
+                o.group.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let deadline = args
+        .deadline
+        .as_deref()
+        .map(parse_duration)
+        .transpose()?
+        .map(|d| Instant::now() + d);
+    let worst_case = Duration::from_secs(bcfg.agent.timeout_secs + bcfg.verify.timeout_secs);
+    let kind = args.runner.map(Into::into).unwrap_or(bcfg.agent.runner);
+    let mut plan = PlanFile {
+        schema: SCHEMA.into(),
+        groups: Vec::new(),
+    };
+    let mut rows = Vec::new();
+    let mut agent_groups = 0u32;
+    let mut spent = 0.0f64;
+    let mut changes_started = 0usize;
+    let out_dir = args.out.clone().unwrap_or_else(default_out);
+    for o in &observed {
+        let decision = decide(o, bcfg.github.max_regenerations);
+        if !decision.needs_agent() {
+            rows.push(Row {
+                group: o.group.clone(),
+                decision: decision.label(),
+                detail: String::new(),
+            });
+            continue;
+        }
+        if args.dry_run {
+            rows.push(Row {
+                group: o.group.clone(),
+                decision: format!("would {}", decision.label()),
+                detail: format!("{} change(s)", o.desired.len()),
+            });
+            continue;
+        }
+        let over_deadline = deadline.is_some_and(|d| Instant::now() + worst_case > d);
+        if agent_groups >= bcfg.github.max_groups_per_run
+            || over_deadline
+            || spent >= bcfg.agent.max_run_budget_usd
+            || crate::process::interrupted()
+        {
+            rows.push(Row {
+                group: o.group.clone(),
+                decision: "deferred".into(),
+                detail: "run limits reached; picked up next run".into(),
+            });
+            continue;
+        }
+        // Large-change guard (sync model §6): counts only work that would start now.
+        let n = base_state.actionable(&o.group).len();
+        if changes_started + n > bcfg.sync.max_changes && !args.allow_large {
+            rows.push(Row {
+                group: o.group.clone(),
+                decision: "deferred".into(),
+                detail: format!(
+                    "large-change guard: {n} change(s) would exceed sync.max_changes = {} (onboarding? run `scripture lock --all`; or dispatch with --allow-large)",
+                    bcfg.sync.max_changes
+                ),
+            });
+            continue;
+        }
+        changes_started += n;
+        agent_groups += 1;
+        let entry = regenerate(
+            &git,
+            &base_state,
+            &o.group,
+            &tmp,
+            kind,
+            (&bot_name, &bot_email),
+            deadline,
+            ctx,
+        )?;
+        spent += entry
+            .report
+            .get("cost_usd")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.0);
+        let outcome = entry
+            .report
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        rows.push(Row {
+            group: o.group.clone(),
+            decision: decision.label(),
+            detail: format!("outcome {outcome}"),
+        });
+        plan.groups.push(entry);
+        if args.phase == Phase::Implement {
+            // Persist after every group so a timeout still publishes finished work.
+            write_plan(&git, &plan, &out_dir)?;
+        }
+    }
+
+    match args.phase {
+        Phase::Implement => {
+            let out = out_dir;
+            write_plan(&git, &plan, &out)?;
+            print_table(&rows, "Scripture reconcile (implement)");
+            anstream::eprintln!(
+                "  {}",
+                paint(DIM, format!("plan written to {}", out.display()))
+            );
+            Ok(OK)
+        }
+        Phase::All => {
+            print_table(&rows, "Scripture reconcile (implement)");
+            if args.dry_run {
+                return Ok(OK);
+            }
+            drop(base_state);
+            publish::publish(
+                ctx,
+                &git,
+                forge.as_ref(),
+                &plan,
+                &args.remote,
+                &base,
+                &retry,
+                false,
+                false,
+            )
+        }
+    }
+}
+
+pub fn default_out() -> PathBuf {
+    match std::env::var_os("RUNNER_TEMP").filter(|v| !v.is_empty()) {
+        Some(t) => PathBuf::from(t).join("scripture-plan"),
+        None => PathBuf::from("scripture-plan"),
+    }
+}
+
+/// Runs the apply transaction for `group` in a fresh worktree of the base, and commits
+/// a tree carrier.
+#[allow(clippy::too_many_arguments)]
+fn regenerate(
+    git: &Git,
+    base: &BaseState,
+    group: &str,
+    tmp: &std::path::Path,
+    kind: scripture_core::config::RunnerKind,
+    identity: (&str, &str),
+    deadline: Option<Instant>,
+    ctx: &Ctx,
+) -> anyhow::Result<PlanGroup> {
+    let wt = TempWorktree::create(
+        git,
+        &base.sha,
+        tmp,
+        &format!("wt-{}", observe::branch_name("", group).replace('/', "-")),
+    )?;
+    let spec_prefix = base.loaded.ws.roots.spec_prefix.clone();
+    let loaded = load_at(&wt.path.join(spec_prefix.trim_end_matches('/')))?;
+    let wt_git = wt.git.clone();
+    let cfg = &loaded.ws.config;
+    let runner = runner_for(&cfg.agent, kind);
+    let actionable = base.actionable(group);
+    let cosmetic = base.cosmetic(group);
+    if !actionable.is_empty() {
+        runner.preflight()?;
+    }
+    let run = RunDir::create(git.root())?;
+    anstream::eprintln!(
+        "{} {group}: {} change(s)",
+        paint(BOLD, "implementing"),
+        actionable.len()
+    );
+    let tx = transaction::run(TxInput {
+        loaded: &loaded,
+        git: &wt_git,
+        changes: actionable.clone(),
+        cosmetic: cosmetic.clone(),
+        runner,
+        runner_kind: kind,
+        run: &run,
+        verify: true,
+        allow_dirty: false,
+        base_rev: Some(base.sha[..12].to_string()),
+        quiet: ctx.quiet,
+        verbose: ctx.verbose,
+        deadline,
+    })?;
+    let hooks = run.path.join("empty-hooks");
+    let hardened = wt_git.hardened(&hooks);
+    transaction::stage(
+        &hardened,
+        &tx,
+        &loaded.ws.repo_path(scripture_core::lock::LOCK_FILE),
+    )?;
+    let carrier = hardened
+        .commit("scripture carrier", Some(identity), true)
+        .context("could not commit the carrier")?;
+    git.run(&[
+        "update-ref",
+        &format!(
+            "{CARRIER_REF}{}",
+            observe::branch_name("", group).trim_start_matches("sync/")
+        ),
+        &carrier,
+    ])?;
+    Ok(PlanGroup {
+        group: group.to_string(),
+        base_sha: base.sha.clone(),
+        carrier,
+        report: serde_json::to_value(&tx.report)?,
+    })
+}
+
+fn write_plan(git: &Git, plan: &PlanFile, out: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(out)?;
+    std::fs::write(out.join(PLAN_FILE), serde_json::to_string_pretty(plan)?)?;
+    if plan.groups.is_empty() {
+        let _ = std::fs::remove_file(out.join(BUNDLE_FILE));
+        return Ok(());
+    }
+    let bundle = out.join(BUNDLE_FILE);
+    let mut args: Vec<String> = vec![
+        "bundle".into(),
+        "create".into(),
+        bundle.display().to_string(),
+    ];
+    for g in &plan.groups {
+        args.push(format!(
+            "{CARRIER_REF}{}",
+            observe::branch_name("", &g.group).trim_start_matches("sync/")
+        ));
+    }
+    for base in plan
+        .groups
+        .iter()
+        .map(|g| g.base_sha.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        args.push(format!("^{base}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    git.run(&refs).context("git bundle create failed")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5400));
+        assert_eq!(parse_duration("45").unwrap(), Duration::from_secs(2700));
+        assert!(parse_duration("1d").is_err());
+    }
+}

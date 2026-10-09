@@ -1,0 +1,34 @@
+# Scripture reconcile, EVALUATION mode: one job, default GITHUB_TOKEN.
+# ⚠ The agent runs in a job that holds a write token. Use `scripture init --github --mode secure`
+#   for production (docs/guide/ci-setup.md).
+# Setup: repository secret ANTHROPIC_API_KEY, and enable
+#   Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
+# Note: PRs opened with GITHUB_TOKEN don't trigger other workflows (e.g. your CI).
+name: scripture
+on:
+  push:
+    branches: [{{base}}]
+    paths: ["{{spec_dir}}/**"]
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+concurrency:
+  group: scripture-reconcile
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Set up your toolchain and dependencies here so `verify.commands` can run.
+      - uses: sghmk12/scripture@{{action_ref}}
+        with:
+          command: reconcile --deadline 120m
+          github-token: ${{ github.token }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
