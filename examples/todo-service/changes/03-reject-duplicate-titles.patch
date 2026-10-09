@@ -1,0 +1,16 @@
+--- a/scripture/todo/store.md
++++ b/scripture/todo/store.md
+@@ -10,7 +10,7 @@
+ 
+ ## Contract
+ 
+-- `add(title) -> Item`: trims the title, assigns the next id, stores and returns the item.
++- `add(title) -> Item`: trims the title, assigns the next id, stores and returns the item. Raises `ValueError` if an open (not done) item already has the same title, compared case-insensitively.
+ - `complete(id) -> Item`: marks the item done and returns it; raises `KeyError` for unknown ids.
+ - `list(include_done = true) -> [Item]`: items in ascending id order, optionally without completed ones.
+ 
+@@ -18,3 +18,4 @@
+ 
+ - [ ] Ids are assigned in increasing order starting at 1.
+ - [ ] Completing an unknown id raises `KeyError`.
++- [ ] Adding "Milk" while "milk" is open raises `ValueError`.

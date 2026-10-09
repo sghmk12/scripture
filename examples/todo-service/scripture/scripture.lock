@@ -1,0 +1,11 @@
+# scripture.lock — managed by Scripture. Do not edit by hand; use `scripture lock`.
+version = 1
+
+[entities]
+"root" = { digest = "6ec3cd970e1fd47f8bf16ff9882e856a6059aa74", path = "README.md" }
+
+"todo" = { digest = "61989bbde96f6ac1258f95db9033652035de62b0", path = "todo/README.md" }
+"todo/format" = { digest = "00421e49c45bbc75f0e0a65067da7e06ef23071c", path = "todo/format.md" }
+"todo/item" = { digest = "cece96b0b2a1aa24698ba14a84deb6043075da0a", path = "todo/item.md" }
+"todo/memory-store" = { digest = "8caf0d0e31119956add664940b5baeb7c25941fc", path = "todo/memory-store.md" }
+"todo/store" = { digest = "ea96f136054b318edae15202eed90e1409d5c4ee", path = "todo/store.md" }

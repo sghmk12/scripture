@@ -1,0 +1,10 @@
+--- a/scripture/todo/item.md
++++ b/scripture/todo/item.md
+@@ -14,6 +14,7 @@
+ | `id` | `int` | Assigned by the store, starting at 1, never reused |
+ | `title` | `str` | Trimmed; must not be empty |
+ | `done` | `bool` | Defaults to `false` |
++| `due` | `date \| None` | Optional due date; `None` when unset |
+ 
+ ## Invariants
+ 

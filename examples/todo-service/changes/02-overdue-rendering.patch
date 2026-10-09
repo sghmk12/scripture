@@ -1,0 +1,10 @@
+--- a/scripture/todo/format.md
++++ b/scripture/todo/format.md
+@@ -14,3 +14,7 @@
+ 
+ One line per item, in the given order: `[x] <id> <title>` for completed items,
+ `[ ] <id> <title>` otherwise, joined with newlines.
++
++### `overdue(items, today) -> [Item]`
++
++Items that are not done and whose `due` date is before `today`, in id order.

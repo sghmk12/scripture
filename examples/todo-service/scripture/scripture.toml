@@ -1,0 +1,14 @@
+# Scripture workspace configuration. Reference: docs/plan/04-spec-format.md §7.1
+version = 1
+requires = ">=0.1, <0.2"   # Scripture versions this workspace supports
+code_root = ".."            # the codebase root, relative to this file
+
+[defaults]
+kind = "module"
+
+[agent]
+runner = "claude"           # "claude" | "command" | "print"
+# instructions_file = "_agent.md"
+
+[verify]
+commands = ["python3 -m unittest -q"]

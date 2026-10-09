@@ -1,0 +1,2 @@
+# Scripture specs use LF everywhere so digests are identical on every platform.
+* text=auto eol=lf

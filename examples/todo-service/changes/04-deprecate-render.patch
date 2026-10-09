@@ -1,0 +1,9 @@
+--- a/scripture/todo/format.md
++++ b/scripture/todo/format.md
+@@ -1,5 +1,6 @@
+ ---
+ kind: utility
++status: deprecated
+ uses: [item]
+ code: [todo/format.py]
+ ---
