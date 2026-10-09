@@ -5,13 +5,17 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::env::Env;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// The signal that interrupted us (Unix; Windows only has the flag).
+#[cfg(unix)]
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 /// After the child exits, wait at most this long for its pipes to close.
