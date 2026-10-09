@@ -1,0 +1,24 @@
+# Scripture's own workspace: Scripture is specified in Scripture.
+version = 1
+requires = ">=0.1, <0.2"
+code_root = ".."
+
+[defaults]
+kind = "module"
+
+# Project-specific kinds (kinds are configurable).
+[kinds.command]
+description = "A `scripture` CLI subcommand"
+required_sections = ["Usage", "Behavior"]
+template = "_templates/command.md"
+
+[kinds.contract]
+description = "A normative contract that components implement"
+implementable = true
+
+[agent]
+runner = "claude"
+instructions_file = "_agent.md"
+
+[verify]
+commands = ["cargo test --workspace --locked"]

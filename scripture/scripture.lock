@@ -1,0 +1,4 @@
+# scripture.lock — managed by Scripture. Do not edit by hand; use `scripture lock`.
+version = 1
+
+[entities]

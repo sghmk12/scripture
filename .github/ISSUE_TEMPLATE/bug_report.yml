@@ -1,0 +1,27 @@
+name: Bug report
+description: Something in Scripture doesn't work as documented
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include the command you ran and its full output.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "`scripture --version`"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS / platform
