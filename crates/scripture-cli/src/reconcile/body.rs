@@ -6,6 +6,7 @@ use scripture_core::status::{Change, ChangeKind};
 use scripture_core::workspace::Workspace;
 
 use super::marker::Marker;
+use super::sets::Update;
 use crate::forge::Forge;
 use crate::sanitize;
 use crate::transaction::{Outcome, RunReport};
@@ -13,22 +14,38 @@ use crate::transaction::{Outcome, RunReport};
 pub const MAX_BODY_BYTES: usize = 60_000;
 
 /// Renders a PR body. `report` text is fenced and capped; `marker` goes last.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ws: &Workspace,
     forge: &dyn Forge,
     base_sha: &str,
     group: &str,
     changes: &[Change],
+    updates: &[Update],
     report: &RunReport,
     marker: Option<&Marker>,
 ) -> String {
     let mut b = String::new();
-    let _ = writeln!(b, "## Scripture: implement `{group}`\n");
+    let _ = writeln!(b, "## Scripture: change set `{group}`\n");
     let short = &base_sha[..base_sha.len().min(12)];
     let _ = writeln!(
         b,
-        "Generated from spec changes at `{short}` by [Scripture](https://github.com/sghmk12/scripture). Review it like any other change; the spec is the source of truth.\n"
+        "Generated from spec changes at `{short}` by [Scripture](https://github.com/sghmk12/scripture). Review and merge it however your repository works (people, agents, or both); merging lands the whole change set. The spec is the source of truth.\n"
     );
+    if !updates.is_empty() {
+        b.push_str("### Spec updates in this change set\n\n| Update | Documents |\n|---|---|\n");
+        for u in updates.iter().take(50) {
+            let ids: Vec<String> = u.ids.iter().map(|i| format!("`{i}`")).collect();
+            let _ = writeln!(
+                b,
+                "| {} {} | {} |",
+                &u.sha[..u.sha.len().min(12)],
+                sanitize::md_cell(&u.subject),
+                ids.join(", ")
+            );
+        }
+        b.push('\n');
+    }
     b.push_str("### Spec changes\n\n| Entity | Change | Spec |\n|---|---|---|\n");
     for c in changes {
         let kind = match &c.kind {
@@ -211,7 +228,21 @@ mod tests {
         let forge =
             crate::forge::fake::FakeForge::open(tempfile::tempdir().unwrap().path().join("f.json"))
                 .unwrap();
-        let body = render(&ws, &forge, &"a".repeat(40), "g", &[], &report, None);
+        let updates = [Update {
+            sha: "b".repeat(40),
+            subject: evil.into(),
+            ids: ["g/a".to_string()].into(),
+        }];
+        let body = render(
+            &ws,
+            &forge,
+            &"a".repeat(40),
+            "g",
+            &[],
+            &updates,
+            &report,
+            None,
+        );
         assert!(!body.contains("<!-- scripture:comment"), "{body}");
         let mut fenced = false;
         let mut outside = String::new();

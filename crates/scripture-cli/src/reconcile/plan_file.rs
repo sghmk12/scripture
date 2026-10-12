@@ -33,6 +33,10 @@ pub struct PlanGroup {
     pub group: String,
     pub base_sha: String,
     pub carrier: String,
+    /// For a stacked set: the branch tip implement built on (publish requires it to be
+    /// the tip it observes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacked_on: Option<String>,
     /// The transaction report (untrusted text; publish fences it).
     pub report: serde_json::Value,
 }
@@ -102,7 +106,7 @@ impl PlanFile {
             ..Default::default()
         };
         plan.groups = entries(&raw, "groups", &mut warnings, |g: &PlanGroup| {
-            is_sha(&g.base_sha) && is_sha(&g.carrier)
+            is_sha(&g.base_sha) && is_sha(&g.carrier) && g.stacked_on.as_deref().is_none_or(is_sha)
         });
         plan.started = entries(&raw, "started", &mut warnings, |s: &Started| {
             is_sha(&s.base_sha)

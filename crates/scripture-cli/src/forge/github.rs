@@ -498,6 +498,20 @@ impl Forge for GitHub {
         Ok(v.get("id").and_then(|i| i.as_u64()))
     }
 
+    fn merge_state(&self, number: u64) -> anyhow::Result<Option<String>> {
+        let (status, v, _) =
+            self.send("GET", &self.repo_path(&format!("/pulls/{number}")), None)?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if v.get("draft").and_then(|d| d.as_bool()) == Some(true) {
+            return Ok(Some("draft".into()));
+        }
+        Ok(v.get("mergeable_state")
+            .and_then(|m| m.as_str())
+            .map(str::to_string))
+    }
+
     fn file_url(&self, rev: &str, path: &str) -> String {
         format!(
             "https://{}/{}/{}/blob/{rev}/{path}",

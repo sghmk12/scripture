@@ -52,6 +52,9 @@ pub trait Forge {
     fn list_comments(&self, number: u64) -> anyhow::Result<Vec<String>>;
     fn request_reviewers(&self, number: u64, users: &[String]) -> anyhow::Result<()>;
     fn user_id(&self, login: &str) -> anyhow::Result<Option<u64>>;
+    /// The PR's merge state as the forge reports it (GitHub's `mergeable_state`:
+    /// `clean`, `blocked`, `dirty`, `unstable`, `behind`, `draft`, …), if known.
+    fn merge_state(&self, number: u64) -> anyhow::Result<Option<String>>;
     fn file_url(&self, rev: &str, path: &str) -> String;
     /// Environment for an authenticated `git push`/`fetch` (empty: use git's own auth).
     fn git_auth_env(&self) -> Vec<(String, String)>;
@@ -141,6 +144,9 @@ impl Forge for Scanning<'_> {
     fn user_id(&self, login: &str) -> anyhow::Result<Option<u64>> {
         self.inner.user_id(login)
     }
+    fn merge_state(&self, number: u64) -> anyhow::Result<Option<String>> {
+        self.inner.merge_state(number)
+    }
     fn file_url(&self, rev: &str, path: &str) -> String {
         self.inner.file_url(rev, path)
     }
@@ -209,8 +215,16 @@ pub fn open_apply_pr(
     } else {
         format!("scripture: implement {first}")
     };
-    let body =
-        crate::reconcile::body::render(&loaded.ws, &forge, "HEAD", "local", changes, report, None);
+    let body = crate::reconcile::body::render(
+        &loaded.ws,
+        &forge,
+        "HEAD",
+        "local",
+        changes,
+        &[],
+        report,
+        None,
+    );
     let pr = forge.create_pr(&NewPullRequest {
         title,
         head: branch.to_string(),

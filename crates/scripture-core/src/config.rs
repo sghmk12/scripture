@@ -110,11 +110,17 @@ pub enum Cosmetic {
     Implement,
 }
 
+/// How pending changes are split into change sets, each implemented and merged as one
+/// pull request (sync model §8.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GroupBy {
+    /// Changes made by the same spec update, or that overlap an open set, go together.
     #[default]
+    Update,
+    /// One set per top-level system.
     System,
+    /// One set for everything.
     Single,
 }
 

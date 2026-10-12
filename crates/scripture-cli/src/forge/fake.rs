@@ -12,6 +12,9 @@ pub struct FakePr {
     pub pr: PullRequest,
     #[serde(default)]
     pub comments: Vec<String>,
+    /// What `merge_state` reports (tests set it).
+    #[serde(default)]
+    pub merge_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +131,7 @@ impl Forge for FakeForge {
         s.prs.push(FakePr {
             pr: pr.clone(),
             comments: Vec::new(),
+            merge_state: None,
         });
         s.writes.push(format!("create_pr {number} {}", new.head));
         self.save(&s);
@@ -210,6 +214,15 @@ impl Forge for FakeForge {
     fn user_id(&self, login: &str) -> anyhow::Result<Option<u64>> {
         // Logins containing "missing" don't exist (tests of strict identity resolution).
         Ok((!login.contains("missing")).then_some(4242))
+    }
+
+    fn merge_state(&self, number: u64) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .load()
+            .prs
+            .into_iter()
+            .find(|p| p.pr.number == number)
+            .and_then(|p| p.merge_state))
     }
 
     fn file_url(&self, rev: &str, path: &str) -> String {

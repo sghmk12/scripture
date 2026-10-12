@@ -61,6 +61,8 @@ pub enum Command {
     Graph(GraphArgs),
     /// Show pending changes between the spec and the lock.
     Status(StatusArgs),
+    /// Show change sets: their documents, implementation PR and merge status.
+    Sets(SetsArgs),
     /// Show semantic and textual diffs of pending changes.
     Diff(DiffArgs),
     /// Record entities as implemented at their current spec content.
@@ -322,6 +324,20 @@ pub struct PublishArgs {
     /// Validate and print actions; write nothing.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SetsFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct SetsArgs {
+    #[arg(long, value_enum, default_value_t = SetsFormat::Text)]
+    pub format: SetsFormat,
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
 }
 
 #[derive(Debug, Args)]

@@ -11,6 +11,7 @@ mod new;
 mod plan;
 mod publish;
 mod reconcile;
+mod sets;
 mod status;
 
 use crate::cli::Command;
@@ -25,6 +26,7 @@ pub fn run(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
         Command::Show(a) => inspect::show(ctx, a),
         Command::Graph(a) => inspect::graph(ctx, a),
         Command::Status(a) => status::run(ctx, a),
+        Command::Sets(a) => sets::run(ctx, a),
         Command::Diff(a) => diff::run(ctx, a),
         Command::Lock(a) => lock::run(ctx, a),
         Command::Plan(a) => plan::run(ctx, a),

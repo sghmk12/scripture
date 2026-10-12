@@ -8,10 +8,11 @@ use scripture_core::config::Config;
 use scripture_core::git::{CommitInfo, Git, MergeCheck};
 use scripture_core::status::{Change, FrozenReason, StatusReport, is_actionable, pending};
 use scripture_core::validate::{ValidateOptions, validate};
-use scripture_core::{Severity, model::group_of};
+use scripture_core::{Severity, lock::LOCK_FILE};
 
 use super::decide::Observation;
 use super::marker::{self, Marker};
+use super::sets::{self, ChangeSet, OpenSet};
 use crate::ctx::{Loaded, load_at};
 use crate::forge::Forge;
 
@@ -50,15 +51,19 @@ impl Drop for TempWorktree {
     }
 }
 
-/// The spec as of a base commit.
+/// The spec as of a base commit, split into change sets.
 pub struct BaseState {
     pub sha: String,
     /// Kept alive so the worktree is removed when the state is dropped.
     _wt: TempWorktree,
     pub loaded: Loaded,
     pub report: StatusReport,
-    /// Ids (per group) whose changes are blocked or whose lock entries are load-frozen.
-    pub blocked: BTreeMap<String, BTreeSet<String>>,
+    /// Ids whose changes are blocked or whose lock entries are load-frozen.
+    pub blocked: BTreeSet<String>,
+    /// Change sets by key, once [`BaseState::assign`] ran.
+    pub sets: BTreeMap<String, ChangeSet>,
+    /// Id → change set key.
+    set_of: BTreeMap<String, String>,
 }
 
 impl BaseState {
@@ -81,7 +86,7 @@ impl BaseState {
                 ..Default::default()
             },
         );
-        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut blocked: BTreeSet<String> = BTreeSet::new();
         for c in &report.changes {
             // Transient reasons a change can't be implemented now: validation errors, or a
             // removal held because a load error may be hiding the entity's id.
@@ -90,20 +95,14 @@ impl BaseState {
                     .iter()
                     .any(|d| d.severity == Severity::Error && d.entity.as_ref() == Some(&c.id))
             {
-                blocked
-                    .entry(c.group.clone())
-                    .or_default()
-                    .insert(c.id.to_string());
+                blocked.insert(c.id.to_string());
             }
         }
         for (id, reason) in &report.frozen {
             if matches!(reason, FrozenReason::LoadError | FrozenReason::Duplicate)
-                && let Some(entry) = loaded.lock.get(id.as_str())
+                && loaded.lock.get(id.as_str()).is_some()
             {
-                blocked
-                    .entry(group_of(id.as_str(), &entry.path))
-                    .or_default()
-                    .insert(id.to_string());
+                blocked.insert(id.to_string());
             }
         }
         Ok(BaseState {
@@ -112,55 +111,142 @@ impl BaseState {
             loaded,
             report,
             blocked,
+            sets: BTreeMap::new(),
+            set_of: BTreeMap::new(),
         })
+    }
+
+    /// Splits the pending changes into change sets (sync model §8.1), given the sets
+    /// whose PRs are open.
+    pub fn assign(&mut self, git: &Git, open: &[OpenSet]) -> anyhow::Result<()> {
+        let mode = self.config().sync.group_by;
+        let spec_prefix = self.loaded.ws.roots.spec_prefix.clone();
+        let computed = sets::compute(
+            git,
+            &self.sha,
+            &spec_prefix,
+            mode,
+            &self.report.changes,
+            open,
+        )?;
+        self.adopt(computed);
+        Ok(())
+    }
+
+    /// Uses another base's change sets (a plan's base: same sets, older commit).
+    pub fn assign_like(&mut self, other: &BaseState) {
+        self.adopt(other.sets.values().cloned().collect());
+    }
+
+    fn adopt(&mut self, computed: Vec<ChangeSet>) {
+        self.set_of.clear();
+        self.sets.clear();
+        for set in computed {
+            for id in &set.ids {
+                self.set_of.insert(id.clone(), set.key.clone());
+            }
+            self.sets.insert(set.key.clone(), set);
+        }
+    }
+
+    /// The change set key of an id, if it has pending work.
+    pub fn set_of(&self, id: &str) -> Option<&str> {
+        self.set_of.get(id).map(String::as_str)
+    }
+
+    fn in_set(&self, c: &Change, key: &str) -> bool {
+        self.set_of(c.id.as_str()) == Some(key)
+    }
+
+    /// Blocked ids of a change set.
+    pub fn blocked_in(&self, key: &str) -> BTreeSet<String> {
+        self.sets
+            .get(key)
+            .map(|s| s.ids.intersection(&self.blocked).cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn config(&self) -> &Config {
         &self.loaded.ws.config
     }
 
-    fn is_blocked(&self, c: &Change) -> bool {
-        self.blocked
-            .get(&c.group)
-            .is_some_and(|b| b.contains(c.id.as_str()))
+    pub fn is_blocked(&self, id: &str) -> bool {
+        self.blocked.contains(id)
     }
 
-    /// Actionable, non-blocked changes of `group`.
-    pub fn actionable(&self, group: &str) -> Vec<Change> {
+    /// Actionable, non-blocked changes of the change set `key`.
+    pub fn actionable(&self, key: &str) -> Vec<Change> {
         let cfg = self.config();
         self.report
             .changes
             .iter()
-            .filter(|c| c.group == group && is_actionable(c, cfg) && !self.is_blocked(c))
+            .filter(|c| {
+                self.in_set(c, key) && is_actionable(c, cfg) && !self.is_blocked(c.id.as_str())
+            })
             .cloned()
             .collect()
     }
 
-    /// Cosmetic changes of `group` (auto-locked with the group's next commit).
-    pub fn cosmetic(&self, group: &str) -> Vec<Change> {
+    /// Cosmetic changes of the change set `key` (auto-locked with its next commit).
+    pub fn cosmetic(&self, key: &str) -> Vec<Change> {
         self.report
             .auto_lockable(self.config())
             .into_iter()
-            .filter(|c| c.group == group)
+            .filter(|c| self.in_set(c, key))
             .cloned()
             .collect()
     }
 
-    /// D_g: non-cosmetic, actionable, non-blocked changes → digest (None for removals).
-    pub fn desired(&self, group: &str) -> BTreeMap<String, Option<String>> {
-        self.actionable(group)
+    /// D_s: non-cosmetic, actionable, non-blocked changes → digest (None for removals).
+    pub fn desired(&self, key: &str) -> BTreeMap<String, Option<String>> {
+        self.actionable(key)
             .into_iter()
             .map(|c| (c.id.to_string(), c.digest.map(|d| d.to_string())))
             .collect()
     }
 
-    pub fn groups(&self) -> BTreeSet<String> {
-        self.report
-            .changes
-            .iter()
-            .map(|c| c.group.clone())
-            .collect()
+    /// Keys of every change set with pending changes.
+    pub fn keys(&self) -> BTreeSet<String> {
+        self.sets.keys().cloned().collect()
     }
+}
+
+/// Open change sets: bot branches whose PR is open, with the ids their marker covers.
+pub fn open_sets(
+    git: &Git,
+    forge: &dyn Forge,
+    branches: &BTreeMap<String, String>,
+    remote: &str,
+    bot_email: &str,
+) -> anyhow::Result<Vec<OpenSet>> {
+    let mut out = Vec::new();
+    for (key, branch) in branches {
+        let Some(pr) = forge.find_open_pr(branch)? else {
+            continue;
+        };
+        let tip = git.rev_parse(&format!("refs/remotes/{remote}/{branch}"))?;
+        let tip_marker = tip.as_deref().and_then(|t| {
+            let info = git.commit_info(t).ok().flatten()?;
+            if !is_bot(&info, bot_email) {
+                return None;
+            }
+            marker::from_message(
+                &git.run(&["log", "-1", "--format=%B", t])
+                    .unwrap_or_default(),
+            )
+        });
+        let marker = tip_marker
+            .or_else(|| marker::from_body(&pr.body))
+            .filter(|m| &m.group == key);
+        out.push(OpenSet {
+            key: key.clone(),
+            pr: pr.number,
+            ids: marker
+                .map(|m| m.desired.into_keys().collect())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(out)
 }
 
 /// `<prefix>sync/<g'>` (sync model §8.1).
@@ -305,10 +391,21 @@ pub fn observe(
         }
         _ => false,
     };
+    let unstackable = match (&tip, &open_pr) {
+        (Some(t), Some(_)) => stack_blocker(git, base, t)?,
+        _ => None,
+    };
+    let absorbed_into = base.sets.values().find_map(|s| {
+        s.absorbed
+            .iter()
+            .any(|a| a.key == group)
+            .then(|| s.open.as_ref().map(|o| (s.key.clone(), o.pr)))
+            .flatten()
+    });
     let obs = Observation {
         group: group.to_string(),
         desired,
-        blocked: base.blocked.get(group).cloned().unwrap_or_default(),
+        blocked: base.blocked_in(group),
         branch_tip: tip,
         ahead: !commits.is_empty(),
         human,
@@ -317,8 +414,51 @@ pub fn observe(
         marker,
         conflicts,
         retry,
+        unstackable,
+        absorbed_into,
     };
     Ok((obs, Some(branch)))
+}
+
+/// Why new changes can't be stacked onto the branch at `tip`, if they can't: the branch
+/// itself changes spec or protected files, or merging the base into it conflicts
+/// outside the lock (lock conflicts are resolved by Scripture).
+pub fn stack_blocker(git: &Git, base: &BaseState, tip: &str) -> anyhow::Result<Option<String>> {
+    let spec_prefix = &base.loaded.ws.roots.spec_prefix;
+    let lock_path = format!("{spec_prefix}{LOCK_FILE}");
+    let globs = crate::guard::protected_globs(base.config())?;
+    if let Some(mb) = git.merge_base(&base.sha, tip)? {
+        let changed = git.run(&["diff", "--name-only", "-z", &mb, tip])?;
+        let bad: Vec<&str> = changed
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .filter(|p| {
+                (crate::guard::in_prefix(p, spec_prefix) && *p != lock_path) || globs.is_match(p)
+            })
+            .take(5)
+            .collect();
+        if !bad.is_empty() {
+            return Ok(Some(format!(
+                "the branch changes spec or protected files ({})",
+                bad.join(", ")
+            )));
+        }
+    }
+    if let MergeCheck::Conflicts(files) = git.merge_check(&base.sha, tip)? {
+        let real: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|f| *f != lock_path)
+            .take(5)
+            .collect();
+        if !real.is_empty() {
+            return Ok(Some(format!(
+                "the branch conflicts with the base in {}",
+                real.join(", ")
+            )));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

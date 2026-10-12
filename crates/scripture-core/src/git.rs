@@ -625,8 +625,24 @@ impl Git {
         identity: (&str, &str),
         date: Option<&str>,
     ) -> Result<String> {
+        self.commit_tree_with_parents(tree, &[parent], message, identity, date)
+    }
+
+    /// `git commit-tree` with any number of parents (a merge commit when more than one).
+    pub fn commit_tree_with_parents(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        identity: (&str, &str),
+        date: Option<&str>,
+    ) -> Result<String> {
         let mut cmd = self.cmd();
-        cmd.args(["commit-tree", tree, "-p", parent, "-F", "-"])
+        cmd.args(["commit-tree", tree]);
+        for p in parents {
+            cmd.args(["-p", p]);
+        }
+        cmd.args(["-F", "-"])
             .env("GIT_AUTHOR_NAME", identity.0)
             .env("GIT_AUTHOR_EMAIL", identity.1)
             .env("GIT_COMMITTER_NAME", identity.0)
@@ -649,6 +665,103 @@ impl Git {
         let out = child.wait_with_output().map_err(GitError::Spawn)?;
         let out = check(&["commit-tree"], out)?;
         Ok(stdout_string(&out)?.trim().to_string())
+    }
+
+    /// The best common ancestor of two commits, if any.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        let out = self.run_raw(["merge-base", a, b])?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(stdout_string(&out)?.trim().to_string()))
+    }
+
+    /// First-parent commits of `rev` (newest first, at most `max`) that change files under
+    /// `pathspec`, each with its subject and the paths it changed relative to its first
+    /// parent. Merge commits count as one change (their first-parent diff).
+    pub fn first_parent_changes(
+        &self,
+        rev: &str,
+        pathspec: &str,
+        max: usize,
+    ) -> Result<Vec<HistoryCommit>> {
+        let n = format!("--max-count={max}");
+        let mut args = vec![
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--no-renames",
+            "--name-only",
+            "--format=%x00%H%x1f%s",
+            &n,
+            rev,
+            "--",
+        ];
+        if !pathspec.is_empty() {
+            args.push(pathspec);
+        }
+        let out = self.run_raw(args)?;
+        if !out.status.success() {
+            return Err(GitError::Failed {
+                args: format!("log --first-parent {rev}"),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut commits = Vec::new();
+        for rec in text.split('\0').filter(|r| !r.trim().is_empty()) {
+            let mut lines = rec.lines();
+            let Some(head) = lines.next() else { continue };
+            let (sha, subject) = head.split_once('\x1f').unwrap_or((head, ""));
+            commits.push(HistoryCommit {
+                sha: sha.trim().to_string(),
+                subject: subject.to_string(),
+                paths: lines
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            });
+        }
+        Ok(commits)
+    }
+
+    /// Object ids for `<rev>:<path>`-style names, in one `cat-file --batch-check`
+    /// process; `None` where the object doesn't exist.
+    pub fn object_ids(&self, names: &[String]) -> Result<Vec<Option<String>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch-check=%(objectname)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(GitError::Spawn)?;
+        let input: String = names.iter().map(|s| format!("{s}\n")).collect();
+        let mut stdin = child.stdin.take().expect("piped");
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let out = child.wait_with_output().map_err(GitError::Spawn)?;
+        let _ = writer.join();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ids: Vec<Option<String>> = text
+            .lines()
+            .map(|l| {
+                let l = l.trim();
+                (l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit())).then(|| l.to_string())
+            })
+            .collect();
+        if ids.len() != names.len() {
+            return Err(GitError::Failed {
+                args: "cat-file --batch-check".into(),
+                stderr: format!("expected {} answers, got {}", names.len(), ids.len()),
+            });
+        }
+        Ok(ids)
     }
 
     /// The tree id of a commit.
@@ -857,6 +970,15 @@ impl Git {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
+}
+
+/// One commit from [`Git::first_parent_changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCommit {
+    pub sha: String,
+    pub subject: String,
+    /// Repo-relative paths changed relative to the first parent.
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

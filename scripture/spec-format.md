@@ -260,7 +260,7 @@ strict_links = false
 [sync]
 removals = "implement"             # "implement" | "report"
 cosmetic = "auto-lock"             # "auto-lock" | "implement"
-group_by = "system"                # "system" | "single"
+group_by = "update"                # "update" | "system" | "single" (sync model §8.1)
 max_changes = 25                   # large-change guard: total actionable changes per run
 
 [agent]

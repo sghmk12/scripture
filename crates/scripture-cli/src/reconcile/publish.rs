@@ -14,7 +14,7 @@ use super::decide::{
     Cause, Decision, LABEL_ATTENTION, LABEL_FAILED, LABEL_REGENERATE, LABEL_REMOVAL, decide,
 };
 use super::marker::{self, Marker};
-use super::observe::{BaseState, archive_name, branch_groups, fetch, observe};
+use super::observe::{BaseState, archive_name, branch_groups, fetch, observe, open_sets};
 use super::plan_file::{BUNDLE_FILE, CARRIER_REF, INCOMING_REF, PLAN_FILE, PlanFile, PlanGroup};
 use super::{Row, bot_identity, print_table, temp_root};
 use crate::cli::PublishArgs;
@@ -84,6 +84,9 @@ pub fn run_command(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<u8> {
     let from_bundle = !plan.groups.is_empty();
     let mut unimportable = BTreeSet::new();
     if from_bundle {
+        // The bundle's prerequisites (bases, stacked branch tips) must be present first.
+        let prefix = cfg.github.branch_prefix.clone();
+        fetch(&git, forge.as_ref(), &args.remote, &base, &prefix).code(FORGE)?;
         let bundle = dir.join(BUNDLE_FILE);
         let imported = if bundle.exists() {
             import_bundle(&git, &bundle, cfg.github.max_diff_bytes)
@@ -256,6 +259,7 @@ pub fn validate_carrier(
     group: &str,
     carrier_tree: &str,
     outcome: Outcome,
+    stacked_on: Option<&str>,
 ) -> Result<(), String> {
     let ws = &base_at.loaded.ws;
     let spec_prefix = ws.roots.spec_prefix.clone();
@@ -327,6 +331,13 @@ pub fn validate_carrier(
             ));
         }
     }
+    // A stack carries the PR's earlier code: only what this attempt changed counts.
+    let code_changed = match stacked_on {
+        None => code_changed,
+        Some(tip) => !stack_delta(git, tip, &base_at.sha, carrier_tree, &spec_prefix)
+            .map_err(|e| e.to_string())?
+            .is_empty(),
+    };
     if outcome == Outcome::NoChanges && code_changed {
         return Err("outcome no_changes, but the carrier changes code".into());
     }
@@ -420,20 +431,65 @@ pub fn validate_carrier(
     Ok(())
 }
 
-fn title(group: &str, n: usize, outcome: Outcome) -> String {
+/// `scripture: implement billing/invoice (+2 more)`, named after the set's first change.
+fn headline(changes: &[Change]) -> String {
+    let first = changes
+        .iter()
+        .find(|c| !c.cosmetic)
+        .or(changes.first())
+        .map(|c| c.id.to_string())
+        .unwrap_or_else(|| "spec changes".into());
+    match changes.len() {
+        0 | 1 => format!("scripture: implement {first}"),
+        n => format!("scripture: implement {first} (+{} more)", n - 1),
+    }
+}
+
+/// Code paths a stacked carrier changes relative to the branch tip it builds on,
+/// leaving out spec files and content that merely arrived from merging the base.
+fn stack_delta(
+    git: &Git,
+    tip: &str,
+    base_sha: &str,
+    carrier_tree: &str,
+    spec_prefix: &str,
+) -> anyhow::Result<Vec<String>> {
+    let tip_tree = git.tree_of(tip)?;
+    let diff = git.diff_tree(&tip_tree, carrier_tree, MAX_CHANGED_FILES)?;
+    let candidates: Vec<&scripture_core::git::TreeChange> = diff
+        .iter()
+        .filter(|c| !guard::in_prefix(&c.path, spec_prefix))
+        .collect();
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|c| format!("{base_sha}:{}", c.path))
+        .collect();
+    let at_base = git.object_ids(&names)?;
+    Ok(candidates
+        .iter()
+        .zip(at_base)
+        .filter(|(c, base_blob)| {
+            let from_base = match base_blob {
+                Some(b) => c.status != 'D' && *b == c.new_sha,
+                None => c.status == 'D',
+            };
+            !from_base
+        })
+        .map(|(c, _)| c.path.clone())
+        .collect())
+}
+
+fn title(changes: &[Change], outcome: Outcome) -> String {
     let prefix = match outcome {
         Outcome::AgentFailed => "[agent failed] ",
         Outcome::VerifyFailed => "[verification failed] ",
         _ => "",
     };
-    format!(
-        "{prefix}scripture: implement {group} ({n} change{})",
-        if n == 1 { "" } else { "s" }
-    )
+    format!("{prefix}{}", headline(changes))
 }
 
-fn commit_message(group: &str, changes: &[Change], m: &Marker) -> String {
-    let mut msg = format!("scripture: implement {group}\n\n");
+fn commit_message(changes: &[Change], m: &Marker) -> String {
+    let mut msg = format!("{}\n\n", headline(changes));
     for c in changes {
         msg.push_str(&format!("- {} {}\n", c.kind.label(), c.id));
     }
@@ -488,7 +544,7 @@ pub fn publish(
         .rev_parse(&format!("refs/remotes/{remote}/{base}"))?
         .ok_or_else(|| fail(FORGE, "base branch not found"))?;
     let spec_prefix = local.ws.roots.spec_prefix.clone();
-    let base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "publish-base")?;
+    let mut base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "publish-base")?;
     let cfg = base_state.config().clone();
     // Every write goes through the scanner: titles, bodies and comments carrying a
     // credential (the forge's own, or one this process holds) are refused.
@@ -498,9 +554,12 @@ pub fn publish(
     let identity = (bot_name.as_str(), bot_email.as_str());
     let plan = input.plan;
 
-    // Only groups publish observed itself: plan-supplied names can't steer it.
-    let mut groups: BTreeSet<String> = base_state.groups();
-    groups.extend(branch_groups(&git, remote, &prefix)?.into_keys());
+    // Only change sets publish computed itself: plan-supplied names can't steer it.
+    let branches = branch_groups(&git, remote, &prefix)?;
+    let open = open_sets(&git, forge, &branches, remote, &bot_email).code(FORGE)?;
+    base_state.assign(&git, &open)?;
+    let mut groups: BTreeSet<String> = base_state.keys();
+    groups.extend(branches.into_keys());
     let mut rows = Vec::new();
     let mut worst = OK;
     for g in plan.groups.iter().map(|g| &g.group) {
@@ -563,39 +622,19 @@ pub fn publish(
                             pr.number,
                             &key,
                             &format!(
-                                "Scripture is holding this PR: {reason}. Resolve it, or add the `{LABEL_REGENERATE}` label to hand the branch back (human commits are archived first)."
+                                "Scripture is holding this PR: {reason}. Resolve it, or add the `{LABEL_REGENERATE}` label to rebuild the branch from the base (commits Scripture didn't make are archived first)."
                             ),
                         )?;
                         Ok((reason.clone(), OK, Tracked::Yes))
                     }
                     Decision::Close => {
                         let pr = o.open_pr.as_ref().expect("close needs a PR");
-                        let mut m = marker::from_body(&pr.body)
-                            .filter(|m| &m.group == g)
-                            .unwrap_or(Marker {
-                                v: 1,
-                                group: g.clone(),
-                                desired: BTreeMap::new(),
-                                outcome: "implemented".into(),
-                                regenerations: 0,
-                                attempted_at: crate::rundir::rfc3339_now(),
-                                closed_by: None,
-                            });
-                        m.closed_by = Some("scripture".into());
-                        let body = format!(
-                            "{}\n\n{}",
-                            pr.body
-                                .rsplit_once("<!-- scripture:state ")
-                                .map(|(h, _)| h)
-                                .unwrap_or(&pr.body)
-                                .trim_end(),
-                            m.body()
-                        );
-                        forge.update_pr(pr.number, None, Some(&body), true)?;
-                        forge.comment(
-                            pr.number,
+                        close_by_scripture(
+                            forge,
+                            pr,
+                            g,
                             &format!(
-                                "Superseded: nothing is pending for `{g}` on `{base}` any more."
+                                "Superseded: nothing in this change set is pending on `{base}` any more."
                             ),
                         )?;
                         if let Some(tip) = &o.branch_tip
@@ -604,6 +643,32 @@ pub fn publish(
                             delete_branch(&git, forge, remote, &branch, tip, &prefix)?;
                         }
                         Ok((format!("closed #{}", pr.number), OK, Tracked::Yes))
+                    }
+                    Decision::Absorbed { pr: into, .. } => {
+                        let pr = o.open_pr.as_ref().expect("absorbed needs a PR");
+                        if let Some(tip) = &o.branch_tip {
+                            // Others' commits are archived; Scripture's are in the PR.
+                            if o.human {
+                                let archive_branch = archive_name(&prefix, g, tip);
+                                push(&git, forge, remote, tip, &archive_branch, Some(""), &prefix)?;
+                            }
+                        }
+                        close_by_scripture(
+                            forge,
+                            pr,
+                            g,
+                            &format!(
+                                "Combined into #{into}: a spec update changed documents in both change sets, so they are implemented and merged together there."
+                            ),
+                        )?;
+                        if let Some(tip) = &o.branch_tip {
+                            delete_branch(&git, forge, remote, &branch, tip, &prefix)?;
+                        }
+                        Ok((
+                            format!("closed #{}, combined into #{into}", pr.number),
+                            OK,
+                            Tracked::Yes,
+                        ))
                     }
                     Decision::DeleteBranch => {
                         delete_branch(
@@ -619,7 +684,7 @@ pub fn publish(
                     Decision::OpenPr => {
                         let m = o.marker.clone().expect("open needs a marker");
                         let pr = forge.create_pr(&NewPullRequest {
-                            title: title(g, m.desired.len(), Outcome::Implemented),
+                            title: title(&base_state.actionable(g), Outcome::Implemented),
                             head: branch.clone(),
                             base: base.to_string(),
                             body: body::render_recovered(g, &m),
@@ -627,7 +692,11 @@ pub fn publish(
                         forge.add_labels(pr.number, &cfg.github.labels)?;
                         Ok((format!("opened #{}", pr.number), OK, Tracked::Yes))
                     }
-                    Decision::Regenerate { cause, archive } => {
+                    Decision::Stack | Decision::Regenerate { .. } => {
+                        let (cause, archive, stack_on) = match &decision {
+                            Decision::Regenerate { cause, archive } => (*cause, *archive, None),
+                            _ => (Cause::SpecChanged, false, o.branch_tip.clone()),
+                        };
                         let source = if input.unimportable.contains(g) {
                             return Ok((
                                 "FAILED: the plan's carrier for this group couldn't be imported"
@@ -636,6 +705,14 @@ pub fn publish(
                                 Tracked::No,
                             ));
                         } else if let Some(entry) = plan.entry(g) {
+                            // Implement must have built on exactly the state publish sees.
+                            if entry.stacked_on != stack_on {
+                                return Ok((
+                                    "skipped: implement built on a different branch state (picked up next run)".into(),
+                                    OK,
+                                    Tracked::No,
+                                ));
+                            }
                             Source::Carrier(entry)
                         } else if plan
                             .started(g)
@@ -674,8 +751,9 @@ pub fn publish(
                             &base_state,
                             &o,
                             source,
-                            *cause,
-                            *archive,
+                            cause,
+                            archive,
+                            stack_on.as_deref(),
                             identity,
                             &tmp,
                             input.from_bundle,
@@ -728,6 +806,39 @@ pub fn publish(
     Ok(worst)
 }
 
+/// Closes `pr` as Scripture's own decision: its marker gets `closed_by: scripture`, so
+/// the close is never read as a reviewer's rejection.
+fn close_by_scripture(
+    forge: &dyn Forge,
+    pr: &crate::forge::PullRequest,
+    g: &str,
+    comment: &str,
+) -> anyhow::Result<()> {
+    let mut m = marker::from_body(&pr.body)
+        .filter(|m| m.group == g)
+        .unwrap_or(Marker {
+            v: 1,
+            group: g.to_string(),
+            desired: BTreeMap::new(),
+            outcome: "implemented".into(),
+            regenerations: 0,
+            attempted_at: crate::rundir::rfc3339_now(),
+            closed_by: None,
+        });
+    m.closed_by = Some("scripture".into());
+    let body = format!(
+        "{}\n\n{}",
+        pr.body
+            .rsplit_once("<!-- scripture:state ")
+            .map(|(h, _)| h)
+            .unwrap_or(&pr.body)
+            .trim_end(),
+        m.body()
+    );
+    forge.update_pr(pr.number, None, Some(&body), true)?;
+    forge.comment(pr.number, comment)
+}
+
 /// Hours since the newest commit on the base touching one of `group`'s pending specs.
 fn pending_age_hours(git: &Git, base: &BaseState, group: &str) -> Option<u64> {
     let ws = &base.loaded.ws;
@@ -771,6 +882,7 @@ fn regenerate(
     source: Source<'_>,
     cause: Cause,
     archive: bool,
+    stack_on: Option<&str>,
     identity: (&str, &str),
     tmp: &std::path::Path,
     from_bundle: bool,
@@ -795,10 +907,15 @@ fn regenerate(
                 )),
                 ..Default::default()
             };
+            // Failure memory leaves a stacked branch's content as it is.
+            let kept = match stack_on {
+                Some(tip) => git.tree_of(tip)?,
+                None => git.tree_of(&base_state.sha)?,
+            };
             (
                 base_state,
                 base_state.sha.clone(),
-                git.tree_of(&base_state.sha)?,
+                kept,
                 report,
                 Outcome::AgentFailed,
                 None,
@@ -853,13 +970,17 @@ fn regenerate(
                         Tracked::No,
                     ));
                 }
-                separate = BaseState::load(
-                    git,
-                    &entry.base_sha,
-                    &base_state.loaded.ws.roots.spec_prefix,
-                    tmp,
-                    &format!("plan-base-{name}"),
-                )?;
+                separate = {
+                    let mut at = BaseState::load(
+                        git,
+                        &entry.base_sha,
+                        &base_state.loaded.ws.roots.spec_prefix,
+                        tmp,
+                        &format!("plan-base-{name}"),
+                    )?;
+                    at.assign_like(base_state);
+                    at
+                };
                 &separate
             };
             if base_at.desired(g) != desired {
@@ -878,7 +999,7 @@ fn regenerate(
             let validation = if report.outcome == Outcome::Printed {
                 Err("the outcome is `printed`; the print runner implements nothing".to_string())
             } else {
-                validate_carrier(git, base_at, cfg, g, &tree, report.outcome)
+                validate_carrier(git, base_at, cfg, g, &tree, report.outcome, stack_on)
             };
             match validation {
                 Ok(()) => {
@@ -890,7 +1011,10 @@ fn regenerate(
                 Err(why) => (
                     base_at,
                     entry.base_sha.clone(),
-                    git.tree_of(&entry.base_sha)?,
+                    match stack_on {
+                        Some(tip) => git.tree_of(tip)?,
+                        None => git.tree_of(&entry.base_sha)?,
+                    },
                     report,
                     Outcome::AgentFailed,
                     Some(why),
@@ -924,8 +1048,18 @@ fn regenerate(
     }
     let mut changes = base_at.actionable(g);
     changes.extend(base_at.cosmetic(g));
-    let message = commit_message(g, &changes, &marker);
-    let commit = git.commit_tree(&tree, &base_sha, &message, identity, None)?;
+    let message = commit_message(&changes, &marker);
+    // A regeneration starts from the base. A stack goes on top of the observed tip: as a
+    // merge of the base when it carries the agent's work, or (failure memory) a plain
+    // commit that changes nothing.
+    let parents: Vec<&str> = match stack_on {
+        None => vec![base_sha.as_str()],
+        Some(tip) if outcome == Outcome::AgentFailed || git.is_ancestor(&base_sha, tip)? => {
+            vec![tip]
+        }
+        Some(tip) => vec![tip, base_sha.as_str()],
+    };
+    let commit = git.commit_tree_with_parents(&tree, &parents, &message, identity, None)?;
     let mut shown = report.clone();
     shown.outcome = outcome;
     if let Some(why) = &rejection {
@@ -933,16 +1067,22 @@ fn regenerate(
             "Scripture rejected the agent's output: {why}. Nothing from it was published."
         ));
     }
+    let updates = base_state
+        .sets
+        .get(g.as_str())
+        .map(|s| s.updates.as_slice())
+        .unwrap_or_default();
     let pr_body = body::render(
         &base_at.loaded.ws,
         forge,
         &base_sha,
         g,
         &changes,
+        updates,
         &shown,
         Some(&marker),
     );
-    let pr_title = title(g, changes.len(), shown.outcome);
+    let pr_title = title(&changes, shown.outcome);
     // Everything that leaves: the body, the title and every added or changed blob
     // (raw bytes, binary files included). A scan that can't complete fails closed.
     let secrets = forge.secrets();
@@ -950,7 +1090,11 @@ fn regenerate(
         || contains_secret(&pr_title, &secrets)
         || tree_leak(
             git,
-            &git.tree_of(&base_sha)?,
+            // Only what this commit adds: the base, or the branch it stacks on.
+            &match stack_on {
+                Some(tip) => git.tree_of(tip)?,
+                None => git.tree_of(&base_sha)?,
+            },
             &tree,
             &secrets,
             MAX_CHANGED_FILES,
@@ -988,18 +1132,35 @@ fn regenerate(
     let number = match &o.open_pr {
         Some(pr) => {
             forge.update_pr(pr.number, Some(&pr_title), Some(&pr_body), false)?;
-            let why = match cause {
-                Cause::SpecChanged => "the spec changed",
-                Cause::Forced => "a retry was requested",
-                Cause::Conflict => "it conflicted with the base branch",
-            };
-            forge.comment(
-                pr.number,
-                &format!(
-                    "Regenerated because {why} (base `{}`).",
+            let note = if stack_on.is_some() {
+                let before = o.marker.as_ref().map(|m| &m.desired);
+                let joined = marker
+                    .desired
+                    .iter()
+                    .filter(|(id, d)| before.and_then(|b| b.get(*id)) != Some(*d))
+                    .count();
+                if rejection.is_some() || outcome == Outcome::AgentFailed {
+                    format!(
+                        "{joined} new spec change(s) joined this change set, but implementing them failed (see the description). The branch still implements the earlier changes."
+                    )
+                } else {
+                    format!(
+                        "Stacked {joined} new spec change(s) onto this PR (base `{}`). Merging it lands the whole change set.",
+                        &base_state.sha[..12]
+                    )
+                }
+            } else {
+                let why = match cause {
+                    Cause::SpecChanged => "the spec changed",
+                    Cause::Forced => "a rebuild was requested",
+                    Cause::Conflict => "it conflicted with the base branch",
+                };
+                format!(
+                    "Regenerated from the base because {why} (base `{}`).",
                     &base_state.sha[..12]
-                ),
-            )?;
+                )
+            };
+            forge.comment(pr.number, &note)?;
             pr.number
         }
         None => {

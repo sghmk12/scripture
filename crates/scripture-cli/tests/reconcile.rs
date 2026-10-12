@@ -126,6 +126,42 @@ impl Ci {
         ]);
     }
 
+    /// Change-set branches on origin: (branch, tip).
+    fn sync_branches(&self) -> Vec<(String, String)> {
+        let out = std::process::Command::new("git")
+            .args(["ls-remote", "origin", "refs/heads/scripture/sync/*"])
+            .current_dir(self.repo.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let (sha, r) = l.split_once('\t')?;
+                Some((
+                    r.trim_start_matches("refs/heads/").to_string(),
+                    sha.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The only change-set branch (name, tip).
+    fn only_branch(&self) -> (String, String) {
+        let b = self.sync_branches();
+        assert_eq!(b.len(), 1, "expected exactly one change-set branch: {b:?}");
+        b.into_iter().next().unwrap()
+    }
+
+    fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        self.repo.git(&["fetch", "-q", "origin"]);
+        std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", a, b])
+            .current_dir(self.repo.path())
+            .status()
+            .unwrap()
+            .success()
+    }
+
     fn remote_branch(&self, b: &str) -> Option<String> {
         let out = std::process::Command::new("git")
             .args(["ls-remote", "origin", &format!("refs/heads/{b}")])
@@ -149,9 +185,7 @@ fn reconcile_opens_one_pr_per_group_and_is_idempotent() {
     );
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
-    let tip = ci
-        .remote_branch("scripture/sync/billing")
-        .expect("bot branch pushed");
+    let (branch, tip) = ci.only_branch();
     // The publisher created its own commit: bot identity, canonical trailer, parent = base.
     let author = ci.repo.git(&["log", "-1", "--format=%ae %ce", &tip]);
     assert_eq!(
@@ -160,7 +194,7 @@ fn reconcile_opens_one_pr_per_group_and_is_idempotent() {
     );
     let msg = ci.repo.git(&["log", "-1", "--format=%B", &tip]);
     assert!(
-        msg.contains("Scripture-State: {\"v\":1,\"group\":\"billing\""),
+        msg.contains("Scripture-State: {\"v\":1,\"group\":\""),
         "{msg}"
     );
     let files = ci.repo.git(&["show", "--name-only", "--format=", &tip]);
@@ -171,7 +205,8 @@ fn reconcile_opens_one_pr_per_group_and_is_idempotent() {
     let st = ci.state();
     let prs = st["prs"].as_array().unwrap();
     assert_eq!(prs.len(), 1);
-    assert_eq!(prs[0]["head"], "scripture/sync/billing");
+    assert_eq!(prs[0]["head"], branch.as_str());
+    assert_eq!(prs[0]["title"], "scripture: implement billing/invoice");
     assert!(
         prs[0]["body"]
             .as_str()
@@ -196,7 +231,7 @@ fn reconcile_opens_one_pr_per_group_and_is_idempotent() {
         "second run must not write: {}",
         stderr(&out)
     );
-    assert_eq!(ci.remote_branch("scripture/sync/billing").unwrap(), tip);
+    assert_eq!(ci.only_branch().1, tip);
     // I5: main untouched by reconcile.
     assert_eq!(
         ci.remote_branch("main").unwrap(),
@@ -205,7 +240,7 @@ fn reconcile_opens_one_pr_per_group_and_is_idempotent() {
 }
 
 #[test]
-fn spec_change_regenerates_and_human_commits_hold() {
+fn spec_changes_stack_onto_the_open_pr_and_keep_reviewer_commits() {
     let ci = Ci::new(GOOD_AGENT);
     ci.push_spec(
         "scripture/billing/invoice.md",
@@ -213,36 +248,60 @@ fn spec_change_regenerates_and_human_commits_hold() {
         "v1",
     );
     assert_eq!(code(&ci.run(&["reconcile"])), 0);
-    let first = ci.remote_branch("scripture/sync/billing").unwrap();
+    let (branch, first) = ci.only_branch();
+    // Another update to the pending doc, plus a new doc in the same commit: they stack
+    // onto the open PR instead of regenerating it or opening another.
+    ci.repo.write(
+        "scripture/billing/tax.md",
+        &spec_entity("utility", "Tax", "Computes tax."),
+    );
     ci.push_spec(
         "scripture/billing/invoice.md",
         &spec_entity("class", "Invoice", "## Responsibilities\n- Bill monthly."),
-        "v2",
+        "v2: invoice and tax",
     );
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let second = ci.remote_branch("scripture/sync/billing").unwrap();
-    assert_ne!(first, second, "regenerated");
+    let (same, second) = ci.only_branch();
+    assert_eq!(same, branch, "the same change set");
+    assert_ne!(first, second);
+    assert!(
+        ci.is_ancestor(&first, &second),
+        "stacked (fast-forward), not rebuilt"
+    );
+    let st = ci.state();
     assert_eq!(
-        ci.state()["prs"].as_array().unwrap().len(),
+        st["prs"].as_array().unwrap().len(),
         1,
-        "same PR updated"
+        "same PR, bigger set"
+    );
+    let body = st["prs"][0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("billing/tax") && body.contains("billing/invoice"),
+        "{body}"
+    );
+    assert!(body.contains("Spec updates in this change set"), "{body}");
+    let files = ci.repo.git(&["diff", "--name-only", &first, &second]);
+    assert!(
+        files.contains("src/billing_tax.txt"),
+        "only the delta: {files}"
     );
 
-    // A reviewer pushes a fix to the bot branch, then the spec moves on: hold, don't overwrite.
+    // A reviewer (a person or an agent) pushes to the branch; the next update still
+    // stacks, on top of their commit.
     ci.repo.git(&["fetch", "-q", "origin"]);
     ci.repo.git(&[
         "checkout",
         "-q",
         "-B",
         "review",
-        "origin/scripture/sync/billing",
+        &format!("origin/{branch}"),
     ]);
-    ci.repo.write("src/billing_invoice.txt", "reviewer fix\n");
+    ci.repo.write("src/review_note.txt", "reviewer fix\n");
     ci.repo.commit_all("reviewer fix");
     ci.repo
-        .git(&["push", "-q", "origin", "review:scripture/sync/billing"]);
-    let human_tip = ci.remote_branch("scripture/sync/billing").unwrap();
+        .git(&["push", "-q", "origin", &format!("review:{branch}")]);
+    let reviewer_tip = ci.only_branch().1;
     ci.push_spec(
         "scripture/billing/invoice.md",
         &spec_entity("class", "Invoice", "## Responsibilities\n- Bill weekly."),
@@ -250,19 +309,105 @@ fn spec_change_regenerates_and_human_commits_hold() {
     );
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, third) = ci.only_branch();
+    assert!(
+        ci.is_ancestor(&reviewer_tip, &third),
+        "the reviewer's commit is kept"
+    );
     assert_eq!(
-        ci.remote_branch("scripture/sync/billing").unwrap(),
-        human_tip,
-        "I6: human work preserved"
+        ci.repo
+            .git(&["show", &format!("{third}:src/review_note.txt")]),
+        "reviewer fix"
     );
     let pr = &ci.state()["prs"][0];
     assert!(
-        pr["labels"]
+        !pr["labels"]
             .as_array()
             .unwrap()
             .iter()
             .any(|l| l == "scripture:needs-attention"),
         "{pr}"
+    );
+}
+
+#[test]
+fn independent_updates_get_separate_prs_and_bridging_updates_combine_them() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "invoice",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    ci.push_spec(
+        "scripture/billing/refund.md",
+        &spec_entity("class", "Refund", "Refunds."),
+        "refund, unrelated to the open invoice set",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    assert_eq!(ci.sync_branches().len(), 2, "two independent change sets");
+    assert_eq!(ci.state()["prs"].as_array().unwrap().len(), 2);
+
+    // One update touching a doc from each set: they are merged together from now on.
+    ci.repo.write(
+        "scripture/billing/refund.md",
+        &spec_entity("class", "Refund", "Refunds, partially too."),
+    );
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills, with refunds."),
+        "invoice and refund together",
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(ci.sync_branches().len(), 1, "{:?}", ci.sync_branches());
+    let st = ci.state();
+    let prs = st["prs"].as_array().unwrap();
+    let open: Vec<&Value> = prs.iter().filter(|p| p["open"] == true).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["number"], 1, "the older PR survives");
+    let closed = prs.iter().find(|p| p["number"] == 2).unwrap();
+    assert!(
+        closed["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().contains("Combined into #1")),
+        "{closed}"
+    );
+    let body = open[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("billing/refund") && body.contains("billing/invoice"),
+        "{body}"
+    );
+}
+
+#[test]
+fn sets_shows_merge_status() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "invoice",
+    );
+    let out = ci.run(&["sets", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let rows: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(rows[0]["status"], "pending: waiting to be implemented");
+    assert_eq!(rows[0]["documents"][0], "billing/invoice");
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let mut st = ci.state();
+    st["prs"][0]["merge_state"] = Value::String("clean".into());
+    std::fs::write(&ci.forge, serde_json::to_string(&st).unwrap()).unwrap();
+    let out = ci.run(&["sets", "--format", "json"]);
+    let rows: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(rows[0]["status"], "open: ready to merge", "{rows}");
+    assert_eq!(rows[0]["pr"]["number"], 1);
+    let out = ci.run(&["sets"]);
+    assert!(
+        stdout(&out).contains("#1 open: ready to merge"),
+        "{}",
+        stdout(&out)
     );
 }
 
@@ -284,10 +429,7 @@ fn implement_then_publish_through_a_bundle() {
     ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(plan_dir.join("plan.json").exists() && plan_dir.join("bundle.git").exists());
-    assert!(
-        ci.remote_branch("scripture/sync/core").is_none(),
-        "implement never pushes"
-    );
+    assert!(ci.sync_branches().is_empty(), "implement never pushes");
     assert_eq!(ci.writes(), 0, "implement never writes to the forge");
 
     // Publish from a fresh clone (no access to the implement job's refs).
@@ -312,7 +454,7 @@ fn implement_then_publish_through_a_bundle() {
     }
     let out = cmd.output().unwrap();
     assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
-    assert!(ci.remote_branch("scripture/sync/core").is_some());
+    assert_eq!(ci.sync_branches().len(), 1);
 }
 
 #[test]
@@ -339,6 +481,8 @@ fn publish_rejects_a_carrier_that_edits_the_spec() {
         serde_json::from_str(&std::fs::read_to_string(plan_dir.join("plan.json")).unwrap())
             .unwrap();
     let carrier = plan["groups"][0]["carrier"].as_str().unwrap().to_string();
+    let key = plan["groups"][0]["group"].as_str().unwrap().to_string();
+    let carrier_ref = format!("refs/scripture/carrier/{key}");
     let wt = ci.repo.home.path().join("evil-wt");
     ci.repo.git(&[
         "worktree",
@@ -352,8 +496,7 @@ fn publish_rejects_a_carrier_that_edits_the_spec() {
     git_in(&wt, &["add", "-A"]);
     git_in(&wt, &["commit", "-q", "-m", "evil"]);
     let evil = git_in(&wt, &["rev-parse", "HEAD"]);
-    ci.repo
-        .git(&["update-ref", "refs/scripture/carrier/core", &evil]);
+    ci.repo.git(&["update-ref", &carrier_ref, &evil]);
     let mut plan = plan;
     plan["groups"][0]["carrier"] = Value::String(evil.clone());
     plan["groups"][0]["report"]["summary"] =
@@ -368,7 +511,7 @@ fn publish_rejects_a_carrier_that_edits_the_spec() {
         "bundle",
         "create",
         plan_dir.join("bundle.git").to_str().unwrap(),
-        "refs/scripture/carrier/core",
+        &carrier_ref,
         &format!("^{base}"),
     ]);
 
@@ -380,9 +523,7 @@ fn publish_rejects_a_carrier_that_edits_the_spec() {
         stderr(&out)
     );
     // The rejection is remembered durably: a failed PR whose branch carries no agent output.
-    let tip = ci
-        .remote_branch("scripture/sync/core")
-        .expect("rejection marker branch");
+    let (_, tip) = ci.only_branch();
     assert_eq!(
         ci.repo.git(&["rev-parse", &format!("{tip}^{{tree}}")]),
         ci.repo.git(&["rev-parse", &format!("{base}^{{tree}}")])
@@ -466,9 +607,7 @@ fn a_credential_in_agent_output_is_never_exported() {
         ],
     );
     assert_eq!(code(&out), 3, "{}", stderr(&out));
-    let tip = ci
-        .remote_branch("scripture/sync/core")
-        .expect("failure memory");
+    let (_, tip) = ci.only_branch();
     let base = ci.repo.git(&["rev-parse", "main"]);
     assert_eq!(
         ci.repo.git(&["rev-parse", &format!("{tip}^{{tree}}")]),
@@ -490,6 +629,7 @@ fn a_squash_merged_branch_with_human_commits_does_not_block_the_group() {
         "v1",
     );
     assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch, _) = ci.only_branch();
     // A reviewer fixes the bot branch (as W12 suggests), then squash-merges it; the
     // branch is not deleted.
     ci.repo.git(&["fetch", "-q", "origin"]);
@@ -498,12 +638,12 @@ fn a_squash_merged_branch_with_human_commits_does_not_block_the_group() {
         "-q",
         "-B",
         "review",
-        "origin/scripture/sync/billing",
+        &format!("origin/{branch}"),
     ]);
     ci.repo.write("src/billing_invoice.txt", "reviewer fix\n");
     ci.repo.commit_all("reviewer fix");
     ci.repo
-        .git(&["push", "-q", "origin", "review:scripture/sync/billing"]);
+        .git(&["push", "-q", "origin", &format!("review:{branch}")]);
     let human_tip = ci.repo.git(&["rev-parse", "HEAD"]);
     ci.repo.git(&["checkout", "-q", "main"]);
     ci.repo.git(&["merge", "-q", "--squash", "review"]);
@@ -519,8 +659,10 @@ fn a_squash_merged_branch_with_human_commits_does_not_block_the_group() {
     );
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let tip = ci.remote_branch("scripture/sync/billing").unwrap();
-    assert_ne!(tip, human_tip, "the consumed branch was regenerated");
+    // The merged branch is cleaned up and the new update is its own change set.
+    let (new_branch, tip) = ci.only_branch();
+    assert_ne!(new_branch, branch);
+    assert_ne!(tip, human_tip);
     let prs = ci.state()["prs"].as_array().unwrap().clone();
     assert_eq!(prs.len(), 2, "a new PR for the new spec state");
     assert!(prs[1]["open"].as_bool().unwrap());
@@ -537,7 +679,7 @@ fn a_group_that_died_mid_run_gets_failure_memory_not_a_rerun() {
     let dir = ci.implement();
     // The job was killed after starting the group: `started`, but no entry.
     let mut plan = ci.plan(&dir);
-    assert_eq!(plan["started"][0]["group"], "core");
+    assert_eq!(plan["started"][0]["group"].as_str().unwrap().len(), 12);
     plan["groups"] = Value::Array(Vec::new());
     ci.write_plan(&dir, &plan);
     let out = ci.run(&["publish", dir.to_str().unwrap()]);
@@ -571,7 +713,7 @@ fn bot_login_is_resolved_strictly_from_the_base_config() {
     ci.push_spec("scripture/a.md", &spec_entity("utility", "A", "a"), "spec");
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let tip = ci.remote_branch("scripture/sync/root").unwrap();
+    let (_, tip) = ci.only_branch();
     assert_eq!(
         ci.repo.git(&["log", "-1", "--format=%an <%ae>", &tip]),
         "my-app[bot] <4242+my-app[bot]@users.noreply.github.com>"
@@ -672,4 +814,61 @@ fn pending_work_that_stays_untracked_fails_publish() {
     let out = ci.run(&["reconcile"]);
     assert_eq!(code(&out), 1, "{}", stderr(&out));
     assert!(stderr(&out).contains("sync model I9"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_branch_that_edits_the_spec_is_held_not_stacked() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "v1",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch, _) = ci.only_branch();
+    // Someone edits the spec on the implementation branch (it belongs on main).
+    ci.repo.git(&["fetch", "-q", "origin"]);
+    ci.repo.git(&[
+        "checkout",
+        "-q",
+        "-B",
+        "review",
+        &format!("origin/{branch}"),
+    ]);
+    ci.repo.write(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills, edited on the branch."),
+    );
+    ci.repo.commit_all("spec edit on the branch");
+    ci.repo
+        .git(&["push", "-q", "origin", &format!("review:{branch}")]);
+    let held_tip = ci.only_branch().1;
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills monthly."),
+        "v2",
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        ci.only_branch().1,
+        held_tip,
+        "nothing is stacked or overwritten"
+    );
+    let pr = &ci.state()["prs"][0];
+    assert!(
+        pr["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "scripture:needs-attention"),
+        "{pr}"
+    );
+    assert!(
+        pr["comments"].as_array().unwrap().iter().any(|c| c
+            .as_str()
+            .unwrap()
+            .contains("changes spec or protected files")),
+        "{pr}"
+    );
 }

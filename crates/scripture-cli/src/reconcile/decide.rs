@@ -1,5 +1,9 @@
-//! The deterministic per-group decision (sync model §8.3). Both reconcile phases run
-//! it on observations they gathered themselves.
+//! The deterministic per-change-set decision (sync model §8.3). Both reconcile phases
+//! run it on observations they gathered themselves.
+//!
+//! Scripture doesn't care who reviews or merges an implementation PR (people or
+//! agents). It keeps each change set's PR current: new spec changes that join an open
+//! set are **stacked** onto its branch, on top of whatever anyone else committed there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,15 +17,17 @@ pub const LABEL_REMOVAL: &str = "scripture:removal";
 
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
+    /// The change set's key.
     pub group: String,
-    /// D_g at the base: non-cosmetic actionable changes (id → digest or None).
+    /// D_s at the base: non-cosmetic actionable changes (id → digest or None).
     pub desired: BTreeMap<String, Option<String>>,
-    /// Ids of this group whose changes are blocked or whose entries are load-frozen.
+    /// Ids of this set whose changes are blocked or whose entries are load-frozen.
     pub blocked: BTreeSet<String>,
     pub branch_tip: Option<String>,
     /// `B..tip` is non-empty.
     pub ahead: bool,
-    /// `B..tip` contains a human (non-bot, non-mechanical) commit.
+    /// `B..tip` contains a commit Scripture didn't author (a person's or another
+    /// agent's; clean merges are mechanical and don't count).
     pub human: bool,
     pub open_pr: Option<PullRequest>,
     /// Closed PRs for the branch, most recently closed first.
@@ -30,8 +36,12 @@ pub struct Observation {
     pub marker: Option<Marker>,
     /// `merge-check(B, tip)` reports conflicts.
     pub conflicts: bool,
-    /// The group is in `--retry`.
+    /// The set is in `--retry`.
     pub retry: bool,
+    /// Why new changes can't be stacked onto the open PR's branch, if they can't.
+    pub unstackable: Option<String>,
+    /// An update combined this open set into another one (key, PR number).
+    pub absorbed_into: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +59,18 @@ pub enum Decision {
     Close,
     DeleteBranch,
     OpenPr,
-    Regenerate { cause: Cause, archive: bool },
+    /// Implement only what changed since the PR's branch, on top of it (fast-forward).
+    Stack,
+    /// Close this PR: its changes now belong to the set of PR `pr`.
+    Absorbed {
+        into: String,
+        pr: u64,
+    },
+    /// Implement the whole set from the base (a new branch, or rebuilding one).
+    Regenerate {
+        cause: Cause,
+        archive: bool,
+    },
 }
 
 impl Decision {
@@ -61,6 +82,8 @@ impl Decision {
             Decision::Close => "close (superseded)".into(),
             Decision::DeleteBranch => "delete leftover branch".into(),
             Decision::OpenPr => "open PR for existing branch".into(),
+            Decision::Stack => "stack new changes onto the open PR".into(),
+            Decision::Absorbed { pr, .. } => format!("combine into #{pr}"),
             Decision::Regenerate { cause, archive } => format!(
                 "regenerate ({}{})",
                 match cause {
@@ -69,7 +92,7 @@ impl Decision {
                     Cause::Conflict => "conflicts with base",
                 },
                 if *archive {
-                    ", archiving human commits"
+                    ", archiving others' commits"
                 } else {
                     ""
                 }
@@ -78,23 +101,32 @@ impl Decision {
     }
 
     pub fn needs_agent(&self) -> bool {
-        matches!(self, Decision::Regenerate { .. })
+        matches!(self, Decision::Regenerate { .. } | Decision::Stack)
     }
 }
 
 pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
     let pr = o.open_pr.as_ref();
-    let force = o.retry || pr.is_some_and(|p| p.labels.iter().any(|l| l == LABEL_REGENERATE));
+    let rebuild = pr.is_some_and(|p| p.labels.iter().any(|l| l == LABEL_REGENERATE));
     let m = o.marker.as_ref();
     // A branch whose tip was merged (squash, rebase or merge commit) is consumed: its
-    // content reached the base, so its commits are no longer human work to protect.
+    // content reached the base, so its commits are no longer work to protect.
     let consumed = pr.is_none()
         && o.branch_tip
             .as_deref()
             .is_some_and(|t| o.closed.iter().any(|p| p.merged && p.head_sha == t));
-    let human = o.human && !consumed;
+    // Commits someone else pushed to the branch, which Scripture never discards.
+    let foreign = o.human && !consumed;
     let ahead = o.ahead && !consumed;
 
+    if pr.is_some()
+        && let Some((into, number)) = &o.absorbed_into
+    {
+        return Decision::Absorbed {
+            into: into.clone(),
+            pr: *number,
+        };
+    }
     if let Some(m) = m
         && m.desired.keys().any(|id| o.blocked.contains(id))
         && pr.is_some()
@@ -102,35 +134,52 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
         return Decision::Hold("the PR covers entities that now have errors".into());
     }
     if o.desired.is_empty() {
-        return match (pr, human, o.branch_tip.is_some()) {
+        return match (pr, foreign, o.branch_tip.is_some()) {
             (Some(_), false, _) => Decision::Close,
             (Some(_), true, _) => {
-                Decision::Hold("nothing pending, but the branch has human commits".into())
+                Decision::Hold("nothing pending, but the branch has others' commits".into())
             }
             (None, false, true) => Decision::DeleteBranch,
-            // Unmerged human commits without a PR are left alone until there is work.
+            // Others' unmerged commits without a PR are left alone until there is work.
             _ => Decision::Nothing("nothing pending".into()),
         };
     }
-    let matches_desired = m.is_some_and(|m| m.desired == o.desired);
-    if pr.is_some() && matches_desired && !force {
-        if !human && o.conflicts {
-            return if m.is_some_and(|m| m.regenerations < max_regenerations) {
-                Decision::Regenerate {
-                    cause: Cause::Conflict,
-                    archive: false,
-                }
-            } else {
-                Decision::Hold("conflicts with the base branch; regeneration limit reached".into())
+    if pr.is_some() {
+        if rebuild {
+            return Decision::Regenerate {
+                cause: Cause::Forced,
+                archive: foreign,
             };
         }
-        return Decision::Refresh;
+        let current = m.is_some_and(|m| m.desired == o.desired);
+        if current && !o.retry {
+            if !foreign && o.conflicts {
+                return if m.is_some_and(|m| m.regenerations < max_regenerations) {
+                    Decision::Regenerate {
+                        cause: Cause::Conflict,
+                        archive: false,
+                    }
+                } else {
+                    Decision::Hold(
+                        "conflicts with the base branch; regeneration limit reached".into(),
+                    )
+                };
+            }
+            return Decision::Refresh;
+        }
+        // New changes joined the set (or a retry): stack them onto the branch.
+        return match &o.unstackable {
+            None => Decision::Stack,
+            // Nobody else's work is on the branch: rebuilding it loses nothing.
+            Some(_) if !foreign => Decision::Regenerate {
+                cause: Cause::SpecChanged,
+                archive: false,
+            },
+            // Held where the PR can carry the label and the explanation (sync model I9).
+            Some(why) => Decision::Hold(format!("can't stack new changes: {why}")),
+        };
     }
-    // Hold only where a PR can carry the label and the explanation (sync model I9).
-    if human && !force && pr.is_some() {
-        return Decision::Hold("the spec moved on, but the branch has human commits".into());
-    }
-    if pr.is_none() && !o.retry {
+    if !o.retry {
         if let Some(last) = o.closed.iter().find(|p| {
             !p.merged
                 && super::marker::from_body(&p.body)
@@ -141,18 +190,19 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
                 "a reviewer closed the PR for exactly this spec state".into(),
             );
         }
-        if o.branch_tip.is_some() && !human && ahead && matches_desired {
+        if o.branch_tip.is_some() && !foreign && ahead && m.is_some_and(|m| m.desired == o.desired)
+        {
             return Decision::OpenPr;
         }
     }
     Decision::Regenerate {
-        cause: if force {
+        cause: if o.retry {
             Cause::Forced
         } else {
             Cause::SpecChanged
         },
-        // Unmerged human commits are archived before the branch is rewritten (I6).
-        archive: human,
+        // Others' unmerged commits are archived before the branch is rewritten (I6).
+        archive: foreign,
     }
 }
 
@@ -232,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_change_regenerates_unless_human() {
+    fn new_changes_stack_onto_the_open_pr_whoever_committed() {
         let mut o = Observation {
             open_pr: Some(pr(&[], String::new(), true, false)),
             marker: Some(marker(&desired('b'), 0, None)),
@@ -240,6 +290,15 @@ mod tests {
             ahead: true,
             ..base()
         };
+        assert_eq!(decide(&o, 2), Decision::Stack);
+        // Reviewers' commits (people or agents) are kept and stacked on.
+        o.human = true;
+        assert_eq!(decide(&o, 2), Decision::Stack);
+        // Can't stack (the branch edits the spec): hold, because others' work is there.
+        o.unstackable = Some("the branch changes spec or protected files (x)".into());
+        assert!(matches!(decide(&o, 2), Decision::Hold(_)));
+        // ... but a bot-only branch is simply rebuilt.
+        o.human = false;
         assert_eq!(
             decide(&o, 2),
             Decision::Regenerate {
@@ -247,15 +306,33 @@ mod tests {
                 archive: false
             }
         );
+        // The hand-back label rebuilds from the base, archiving others' commits.
         o.human = true;
-        assert!(matches!(decide(&o, 2), Decision::Hold(_)));
-        // Hand-back label forces regeneration with archive.
         o.open_pr = Some(pr(&[LABEL_REGENERATE], String::new(), true, false));
         assert_eq!(
             decide(&o, 2),
             Decision::Regenerate {
                 cause: Cause::Forced,
                 archive: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_set_combined_into_another_closes_its_pr() {
+        let o = Observation {
+            open_pr: Some(pr(&[], String::new(), true, false)),
+            marker: Some(marker(&desired('a'), 0, None)),
+            branch_tip: Some("t".into()),
+            absorbed_into: Some(("older".into(), 7)),
+            desired: BTreeMap::new(),
+            ..base()
+        };
+        assert_eq!(
+            decide(&o, 2),
+            Decision::Absorbed {
+                into: "older".into(),
+                pr: 7
             }
         );
     }
@@ -282,20 +359,14 @@ mod tests {
     }
 
     #[test]
-    fn retry_forces_even_when_up_to_date() {
+    fn retry_restacks_an_up_to_date_pr() {
         let o = Observation {
             open_pr: Some(pr(&[], String::new(), true, false)),
             marker: Some(marker(&desired('a'), 0, None)),
             retry: true,
             ..base()
         };
-        assert_eq!(
-            decide(&o, 2),
-            Decision::Regenerate {
-                cause: Cause::Forced,
-                archive: false
-            }
-        );
+        assert_eq!(decide(&o, 2), Decision::Stack);
     }
 
     #[test]
@@ -468,34 +539,37 @@ mod tests {
                             for empty in bools {
                                 for marker_state in 0..3 {
                                     for blocked in bools {
-                                        let m = match marker_state {
-                                            0 => None,
-                                            1 => Some(marker(&desired('a'), 2, None)),
-                                            _ => Some(marker(&desired('z'), 0, None)),
-                                        };
-                                        let o = Observation {
-                                            desired: if empty {
-                                                BTreeMap::new()
-                                            } else {
-                                                desired('a')
-                                            },
-                                            blocked: if blocked {
-                                                ["g/a".to_string()].into()
-                                            } else {
-                                                BTreeSet::new()
-                                            },
-                                            branch_tip: Some("x".into()),
-                                            ahead,
-                                            human,
-                                            open_pr: open
-                                                .then(|| pr(&[], String::new(), true, false)),
-                                            marker: m,
-                                            conflicts,
-                                            retry,
-                                            ..base()
-                                        };
-                                        if let Decision::Hold(why) = decide(&o, 2) {
-                                            assert!(open, "Hold without a PR ({why}): {o:?}");
+                                        for stackable in bools {
+                                            let m = match marker_state {
+                                                0 => None,
+                                                1 => Some(marker(&desired('a'), 2, None)),
+                                                _ => Some(marker(&desired('z'), 0, None)),
+                                            };
+                                            let o = Observation {
+                                                desired: if empty {
+                                                    BTreeMap::new()
+                                                } else {
+                                                    desired('a')
+                                                },
+                                                blocked: if blocked {
+                                                    ["g/a".to_string()].into()
+                                                } else {
+                                                    BTreeSet::new()
+                                                },
+                                                branch_tip: Some("x".into()),
+                                                ahead,
+                                                human,
+                                                open_pr: open
+                                                    .then(|| pr(&[], String::new(), true, false)),
+                                                marker: m,
+                                                conflicts,
+                                                retry,
+                                                unstackable: (!stackable).then(|| "x".to_string()),
+                                                ..base()
+                                            };
+                                            if let Decision::Hold(why) = decide(&o, 2) {
+                                                assert!(open, "Hold without a PR ({why}): {o:?}");
+                                            }
                                         }
                                     }
                                 }
