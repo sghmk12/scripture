@@ -690,8 +690,8 @@ impl Git {
             "log",
             "--first-parent",
             "--diff-merges=first-parent",
-            "--no-renames",
-            "--name-only",
+            "-M",
+            "--name-status",
             "--format=%x00%H%x1f%s",
             &n,
             rev,
@@ -713,14 +713,28 @@ impl Git {
             let mut lines = rec.lines();
             let Some(head) = lines.next() else { continue };
             let (sha, subject) = head.split_once('\x1f').unwrap_or((head, ""));
+            let mut paths = Vec::new();
+            let mut renames = Vec::new();
+            for line in lines.map(str::trim_end).filter(|l| !l.is_empty()) {
+                let mut fields = line.split('\t');
+                let status = fields.next().unwrap_or("");
+                let rest: Vec<&str> = fields.collect();
+                match (status.chars().next(), rest.as_slice()) {
+                    (Some('R'), [from, to]) => {
+                        renames.push((from.to_string(), to.to_string()));
+                        paths.push(from.to_string());
+                        paths.push(to.to_string());
+                    }
+                    (Some('C'), [_, to]) => paths.push(to.to_string()),
+                    (_, [path]) => paths.push(path.to_string()),
+                    _ => {}
+                }
+            }
             commits.push(HistoryCommit {
                 sha: sha.trim().to_string(),
                 subject: subject.to_string(),
-                paths: lines
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect(),
+                paths,
+                renames,
             });
         }
         Ok(commits)
@@ -951,6 +965,85 @@ impl Git {
         result
     }
 
+    /// `merge-tree --write-tree` of `a` and `b`: the resulting tree (with conflict markers
+    /// in conflicted files) and the conflicted paths.
+    pub fn merge_tree_full(&self, a: &str, b: &str) -> Result<(String, Vec<String>)> {
+        let out = self.run_raw([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            a,
+            b,
+        ])?;
+        let text = stdout_string(&out)?;
+        let mut lines = text.lines();
+        match (out.status.code(), lines.next()) {
+            (Some(0 | 1), Some(tree)) if tree.len() == 40 => Ok((
+                tree.to_string(),
+                lines
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )),
+            _ => Err(GitError::Failed {
+                args: format!("merge-tree --write-tree {a} {b}"),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            }),
+        }
+    }
+
+    /// Writes `bytes` as a blob and returns its id.
+    pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        let mut child = self
+            .cmd()
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(GitError::Spawn)?;
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(bytes)
+            .map_err(GitError::Spawn)?;
+        let out = check(
+            &["hash-object"],
+            child.wait_with_output().map_err(GitError::Spawn)?,
+        )?;
+        Ok(stdout_string(&out)?.trim().to_string())
+    }
+
+    /// `tree` with the regular file at `path` replaced by `blob`, via a private index.
+    pub fn replace_in_tree(&self, tree: &str, path: &str, blob: &str) -> Result<String> {
+        let index = self.git_dir.join(format!(
+            "scripture-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let env = [("GIT_INDEX_FILE".to_string(), index.display().to_string())];
+        let result = (|| {
+            self.run_env(&["read-tree", tree], &env)?;
+            self.run_env(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{blob},{path}"),
+                ],
+                &env,
+            )?;
+            Ok(self.run_env(&["write-tree"], &env)?.trim().to_string())
+        })();
+        let _ = std::fs::remove_file(&index);
+        result
+    }
+
     /// Writes the index as a tree and returns its id.
     pub fn write_tree(&self) -> Result<String> {
         Ok(self.run(&["write-tree"])?.trim().to_string())
@@ -977,8 +1070,10 @@ impl Git {
 pub struct HistoryCommit {
     pub sha: String,
     pub subject: String,
-    /// Repo-relative paths changed relative to the first parent.
+    /// Repo-relative paths changed relative to the first parent (both sides of renames).
     pub paths: Vec<String>,
+    /// Renames detected in the commit: (from, to).
+    pub renames: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

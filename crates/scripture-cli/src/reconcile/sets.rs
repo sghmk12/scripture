@@ -3,10 +3,11 @@
 //!
 //! With `group_by = "update"` (the default), a **spec update** is a first-parent commit
 //! on the base branch that changes spec files. A pending change's *window* is the run of
-//! updates that touched its file since the spec last matched the lock. Changes whose
-//! windows share an update belong together, and so do the changes an open set's PR
-//! already covers: each connected component is one change set. A component holding
-//! several open sets keeps the oldest PR and absorbs the others.
+//! updates that touched its file (following renames) since the spec last matched the
+//! lock. Changes whose windows share an update belong together, and so do the changes
+//! an open set's PR already covers: each connected component is one change set. A
+//! component holding several open sets keeps the oldest PR and absorbs the others.
+//! Cosmetic changes join a set but never bridge two.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,6 +49,9 @@ pub struct ChangeSet {
 }
 
 /// Splits `changes` (all pending changes at `base_sha`) into change sets.
+/// Splits `changes` (all pending changes at `base_sha`) into change sets. `open` are the
+/// sets whose PR is open; `rejected` those whose last PR a reviewer closed unmerged
+/// (they keep their key, so their rejection memory is found again).
 pub fn compute(
     git: &Git,
     base_sha: &str,
@@ -55,8 +59,13 @@ pub fn compute(
     mode: GroupBy,
     changes: &[Change],
     open: &[OpenSet],
+    rejected: &[OpenSet],
 ) -> anyhow::Result<Vec<ChangeSet>> {
-    let (history, windows) = windows(git, base_sha, spec_prefix, changes)?;
+    let Windows {
+        history,
+        windows,
+        links,
+    } = windows(git, base_sha, spec_prefix, changes)?;
     let mut dsu = Dsu::default();
     for c in changes {
         dsu.add(c.id.as_str());
@@ -72,8 +81,29 @@ pub fn compute(
                     }
                 }
             }
+            let pending: BTreeSet<&str> = changes.iter().map(|c| c.id.as_str()).collect();
+            for set in rejected {
+                let ids: Vec<&str> = set
+                    .ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|i| pending.contains(i))
+                    .collect();
+                for pair in ids.windows(2) {
+                    dsu.union(pair[0], pair[1]);
+                }
+            }
+            let cosmetic: BTreeSet<&str> = changes
+                .iter()
+                .filter(|c| c.cosmetic)
+                .map(|c| c.id.as_str())
+                .collect();
+            // Updates link the docs they really changed; formatting-only edits don't.
             let mut by_commit: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
-            for (id, w) in &windows {
+            for (id, w) in &links {
+                if cosmetic.contains(id.as_str()) {
+                    continue;
+                }
                 for &i in w {
                     by_commit.entry(i).or_default().push(id.as_str());
                 }
@@ -81,6 +111,18 @@ pub fn compute(
             for ids in by_commit.values() {
                 for pair in ids.windows(2) {
                     dsu.union(pair[0], pair[1]);
+                }
+            }
+            // A cosmetic change joins the set of the newest update in its window that also
+            // changed something real; it never links two sets (formatting sweeps).
+            for id in &cosmetic {
+                if let Some(other) = windows
+                    .get(*id)
+                    .into_iter()
+                    .flatten()
+                    .find_map(|i| by_commit.get(i).and_then(|ids| ids.first()))
+                {
+                    dsu.union(id, other);
                 }
             }
         }
@@ -117,6 +159,13 @@ pub fn compute(
             .collect();
         opens.sort_by_key(|s| s.pr);
         let survivor = (!opens.is_empty()).then(|| opens.remove(0));
+        // Without an open PR, the most recently rejected set keeps its key, so its
+        // rejection memory is found again.
+        let sticky = rejected
+            .iter()
+            .filter(|s| mode == GroupBy::Update && s.ids.iter().any(|i| ids.contains(i)))
+            .max_by_key(|s| s.pr)
+            .map(|s| s.key.clone());
         // Oldest first: history is newest first, so a larger index is older.
         let mut used: BTreeSet<usize> = BTreeSet::new();
         for id in &ids {
@@ -137,6 +186,7 @@ pub fn compute(
             .collect();
         let key = match (&survivor, mode) {
             (Some(s), _) => s.key.clone(),
+            (None, GroupBy::Update) if sticky.is_some() => sticky.clone().unwrap_or_default(),
             (None, GroupBy::Single) => "all".to_string(),
             (None, GroupBy::System) => ids
                 .iter()
@@ -166,82 +216,142 @@ pub fn compute(
     Ok(sets)
 }
 
-/// Id → indices (into the history) of the updates in its window.
-type Windows = BTreeMap<String, Vec<usize>>;
+/// The base's spec history and the updates relevant to each pending change.
+struct Windows {
+    /// Spec updates, newest first.
+    history: Vec<HistoryCommit>,
+    /// Id → indices into `history` of the updates in its window.
+    windows: BTreeMap<String, Vec<usize>>,
+    /// Id → the subset of its window that changed it for real (not formatting only):
+    /// the updates that link it to other docs.
+    links: BTreeMap<String, Vec<usize>>,
+}
 
-/// The base's spec history (newest first) and every change's window.
 fn windows(
     git: &Git,
     base_sha: &str,
     spec_prefix: &str,
     changes: &[Change],
-) -> anyhow::Result<(Vec<HistoryCommit>, Windows)> {
+) -> anyhow::Result<Windows> {
     let history = git.first_parent_changes(base_sha, spec_prefix, MAX_HISTORY)?;
-    // For each change: its paths, the locked digest, and the updates touching a path.
+    // Each change's candidate updates, newest first, with the paths its file had there
+    // (renames are followed backwards).
     struct Probe<'a> {
         id: &'a str,
-        paths: Vec<String>,
         digest: Option<String>,
-        candidates: Vec<usize>,
+        candidates: Vec<(usize, Vec<String>)>,
     }
     let mut probes = Vec::new();
     for c in changes {
-        let mut paths: Vec<String> = Vec::new();
+        let mut paths: BTreeSet<String> = BTreeSet::new();
         if let Some(p) = &c.path {
-            paths.push(format!("{spec_prefix}{p}"));
+            paths.insert(format!("{spec_prefix}{p}"));
         }
         if let Some(l) = &c.locked {
-            let p = format!("{spec_prefix}{}", l.path);
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
+            paths.insert(format!("{spec_prefix}{}", l.path));
         }
-        let candidates = history
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| h.paths.iter().any(|p| paths.contains(p)))
-            .map(|(i, _)| i)
-            .collect();
+        let mut candidates = Vec::new();
+        for (i, h) in history.iter().enumerate() {
+            if !h.paths.iter().any(|p| paths.contains(p)) {
+                continue;
+            }
+            // Follow a rename before looking at this update, so its "before" side is
+            // read from the old path.
+            for (from, to) in &h.renames {
+                if paths.contains(to) {
+                    paths.insert(from.clone());
+                }
+            }
+            candidates.push((i, paths.iter().cloned().collect()));
+        }
         probes.push(Probe {
             id: c.id.as_str(),
-            paths,
             digest: c.locked.as_ref().map(|l| l.digest.to_string()),
             candidates,
         });
     }
-    // What each path held just before each candidate update, in one git process.
+    // What each path held after and before each candidate update: one batched lookup,
+    // then the contents (the lock's digests are CRLF-normalised, and formatting-only
+    // updates are recognised by content).
     let mut names = Vec::new();
     for p in &probes {
-        for &i in &p.candidates {
-            for path in &p.paths {
-                names.push(format!("{}^1:{path}", history[i].sha));
+        for (i, paths) in &p.candidates {
+            for path in paths {
+                names.push(format!("{}:{path}", history[*i].sha));
+                names.push(format!("{}^1:{path}", history[*i].sha));
             }
         }
     }
     let ids = git.object_ids(&names)?;
-    let mut answers = ids.into_iter();
-    let mut out = BTreeMap::new();
+    let unique: Vec<String> = ids
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    git.for_each_blob(&unique, |sha, bytes| {
+        texts.insert(sha.to_string(), String::from_utf8(bytes.to_vec()).ok());
+    })?;
+    let digest_of = |id: &Option<String>| -> Option<String> {
+        let id = id.as_ref()?;
+        Some(match texts.get(id) {
+            Some(Some(text)) => scripture_core::hash::blob_digest(text).to_string(),
+            _ => id.clone(),
+        })
+    };
+    let text_of = |id: &Option<String>| -> Option<&str> {
+        texts.get(id.as_ref()?).and_then(|t| t.as_deref())
+    };
+    let mut answers = ids.iter();
+    let mut windows = BTreeMap::new();
+    let mut links = BTreeMap::new();
     for p in probes {
         let mut window = Vec::new();
+        let mut linking = Vec::new();
         let mut stopped = false;
-        for &i in &p.candidates {
-            let before: Vec<Option<String>> =
-                p.paths.iter().map(|_| answers.next().flatten()).collect();
+        for (i, paths) in &p.candidates {
+            let mut after_ids = Vec::new();
+            let mut before_ids = Vec::new();
+            for _ in paths {
+                after_ids.push(answers.next().cloned().flatten());
+                before_ids.push(answers.next().cloned().flatten());
+            }
             if stopped {
                 continue; // still consume this candidate's answers
             }
-            window.push(i);
-            // The window starts at the update that moved the spec away from the lock,
-            // or that created the file.
+            let after: Vec<Option<String>> = after_ids.iter().map(&digest_of).collect();
+            let before: Vec<Option<String>> = before_ids.iter().map(&digest_of).collect();
+            // An update that produced the locked content was implemented: stop before it.
+            if p.digest.is_some() && after.contains(&p.digest) {
+                stopped = true;
+                continue;
+            }
+            window.push(*i);
+            let old = before_ids.iter().find_map(&text_of);
+            let new = after_ids.iter().find_map(&text_of);
+            let formatting_only = matches!((old, new), (Some(a), Some(b)) if
+                scripture_core::diff::is_cosmetic(a, b, false));
+            if !formatting_only {
+                linking.push(*i);
+            }
+            // The window starts at the update that moved the spec away from the lock, or
+            // that created the file.
             let was_locked = p.digest.is_some() && before.contains(&p.digest);
             let was_absent = before.iter().all(Option::is_none);
             if was_locked || was_absent {
                 stopped = true;
             }
         }
-        out.insert(p.id.to_string(), window);
+        windows.insert(p.id.to_string(), window);
+        links.insert(p.id.to_string(), linking);
     }
-    Ok((history, out))
+    Ok(Windows {
+        history,
+        windows,
+        links,
+    })
 }
 
 #[derive(Default)]
@@ -342,6 +452,7 @@ mod tests {
                 GroupBy::Update,
                 &report.changes,
                 open,
+                &[],
             )
             .unwrap()
         }
@@ -428,5 +539,109 @@ mod tests {
         let sets = r.sets(&lock_text, &[]);
         assert_eq!(sets.len(), 2, "{sets:#?}");
         assert!(sets.iter().all(|s| s.updates.len() == 1));
+    }
+
+    #[test]
+    fn renames_are_followed_back_to_the_update_that_created_the_doc() {
+        let r = Repo::new();
+        r.commit(
+            &[("scripture/a.md", "# A\n"), ("scripture/c.md", "# C\n")],
+            "add a and c together",
+        );
+        r.git(&["mv", "scripture/a.md", "scripture/b.md"]);
+        r.git(&["commit", "-q", "-m", "rename a to b"]);
+        let sets = r.sets("", &[]);
+        assert_eq!(
+            sets.len(),
+            1,
+            "b and c came from the same update: {sets:#?}"
+        );
+        assert_eq!(ids(&sets[0]), ["b", "c"]);
+    }
+
+    #[test]
+    fn formatting_only_updates_dont_link_sets() {
+        let r = Repo::new();
+        r.commit(
+            &[
+                ("scripture/a.md", "# A\n\nAlpha.\n"),
+                ("scripture/b.md", "# B\n\nBeta.\n"),
+            ],
+            "add a and b",
+        );
+        let root = r.dir.path().join("scripture");
+        let loaded = crate::ctx::load_at(&root).unwrap();
+        let lock = scripture_core::status::lock_all(&loaded.ws, &loaded.lock).to_canonical_string();
+        // A formatting sweep touches both; then each gets its own real edit.
+        r.commit(
+            &[
+                ("scripture/a.md", "# A\n\nAlpha.\n\n"),
+                ("scripture/b.md", "#  B\n\nBeta.\n"),
+            ],
+            "reformat",
+        );
+        r.commit(&[("scripture/a.md", "# A\n\nAlpha, edited.\n")], "edit a");
+        r.commit(&[("scripture/b.md", "# B\n\nBeta, edited.\n")], "edit b");
+        let sets = r.sets(&lock, &[]);
+        assert_eq!(sets.len(), 2, "the sweep must not merge them: {sets:#?}");
+    }
+
+    #[test]
+    fn an_update_that_produced_the_locked_content_is_not_in_the_window() {
+        let r = Repo::new();
+        r.commit(&[("scripture/a.md", "# A\n")], "add a");
+        // The lock was recorded for content that landed through a merge commit.
+        r.git(&["checkout", "-q", "-b", "feature"]);
+        r.commit(
+            &[("scripture/a.md", "# A, from the feature\n")],
+            "feature edit",
+        );
+        r.git(&["checkout", "-q", "main"]);
+        r.commit(&[("scripture/c.md", "# C\n")], "add c meanwhile");
+        r.git(&["merge", "-q", "--no-ff", "feature", "-m", "merge feature"]);
+        let root = r.dir.path().join("scripture");
+        let loaded = crate::ctx::load_at(&root).unwrap();
+        let mut lock = loaded.lock.clone();
+        let a = loaded.ws.get("a").unwrap();
+        lock.set("a", scripture_core::status::lock_entry_for(a, None));
+        r.commit(&[("scripture/a.md", "# A, edited later\n")], "edit a");
+        let sets = r.sets(&lock.to_canonical_string(), &[]);
+        let a_set = sets.iter().find(|s| s.ids.contains("a")).unwrap();
+        assert_eq!(
+            a_set.updates.len(),
+            1,
+            "only the edit after the merge: {sets:#?}"
+        );
+        assert_eq!(a_set.updates[0].subject, "edit a");
+    }
+
+    #[test]
+    fn a_rejected_set_keeps_its_key() {
+        let r = Repo::new();
+        r.commit(&[("scripture/a.md", "# A\n")], "add a");
+        let rejected = [OpenSet {
+            key: "rejectedkey0".into(),
+            pr: 3,
+            ids: ["a".to_string()].into(),
+        }];
+        let sets = r.sets("", &[]);
+        assert_ne!(sets[0].key, "rejectedkey0");
+        let root = r.dir.path().join("scripture");
+        std::fs::write(root.join("scripture.lock"), "").unwrap();
+        let loaded = crate::ctx::load_at(&root).unwrap();
+        let git = Git::discover(r.dir.path()).unwrap().unwrap();
+        let report = scripture_core::status::pending(&loaded.ws, &loaded.lock, loaded.blobs());
+        let head = r.git(&["rev-parse", "HEAD"]);
+        let sets = compute(
+            &git,
+            &head,
+            "scripture/",
+            GroupBy::Update,
+            &report.changes,
+            &[],
+            &rejected,
+        )
+        .unwrap();
+        assert_eq!(sets[0].key, "rejectedkey0");
     }
 }

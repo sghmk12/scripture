@@ -37,6 +37,10 @@ pub struct PlanGroup {
     /// the tip it observes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacked_on: Option<String>,
+    /// The set's desired state as implement computed it (publish requires its own to
+    /// match, so both phases worked on the same change set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired: Option<std::collections::BTreeMap<String, Option<String>>>,
     /// The transaction report (untrusted text; publish fences it).
     pub report: serde_json::Value,
 }

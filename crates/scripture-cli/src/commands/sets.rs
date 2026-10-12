@@ -39,7 +39,11 @@ struct PrRow {
 
 pub fn run(ctx: &Ctx, args: SetsArgs) -> anyhow::Result<u8> {
     let local = ctx.load()?;
-    let git = local.require_git()?.clone();
+    crate::reconcile::require_full_history(local.require_git()?)?;
+    let tmp = temp_root();
+    std::fs::create_dir_all(tmp.join("empty-hooks"))?;
+    // Read-only, but it creates a worktree of the base: no hooks or filters run.
+    let git = local.require_git()?.hardened(&tmp.join("empty-hooks"));
     let cfg = &local.ws.config;
     let prefix = cfg.github.branch_prefix.clone();
     if prefix.trim().is_empty() {
@@ -55,14 +59,20 @@ pub fn run(ctx: &Ctx, args: SetsArgs) -> anyhow::Result<u8> {
     let b_sha = git
         .rev_parse(&format!("refs/remotes/{}/{base}", args.remote))?
         .ok_or_else(|| fail(FORGE, format!("{}/{base} not found", args.remote)))?;
-    let tmp = temp_root();
-    std::fs::create_dir_all(&tmp)?;
     let spec_prefix = local.ws.roots.spec_prefix.clone();
     let mut base_state = BaseState::load(&git, &b_sha, &spec_prefix, &tmp, "sets-base")?;
     let bcfg = base_state.config().clone();
     let (_, bot_email) = bot_identity(&bcfg, forge.as_ref())?;
     let branches = branch_groups(&git, &args.remote, &prefix)?;
-    let open = open_sets(&git, forge.as_ref(), &branches, &args.remote, &bot_email).code(FORGE)?;
+    let open = open_sets(
+        &git,
+        forge.as_ref(),
+        &branches,
+        &args.remote,
+        &b_sha,
+        &bot_email,
+    )
+    .code(FORGE)?;
     base_state.assign(&git, &open)?;
     let mut keys: BTreeSet<String> = base_state.keys();
     keys.extend(branches.into_keys());
@@ -119,6 +129,8 @@ pub fn run(ctx: &Ctx, args: SetsArgs) -> anyhow::Result<u8> {
         });
     }
 
+    drop(base_state);
+    let _ = std::fs::remove_dir_all(&tmp);
     match args.format {
         SetsFormat::Json => {
             anstream::println!("{}", serde_json::to_string_pretty(&rows)?);

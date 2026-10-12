@@ -868,7 +868,384 @@ fn a_branch_that_edits_the_spec_is_held_not_stacked() {
         pr["comments"].as_array().unwrap().iter().any(|c| c
             .as_str()
             .unwrap()
-            .contains("changes spec or protected files")),
+            .contains("change spec, lock or protected files")),
         "{pr}"
+    );
+}
+
+/// Like GOOD_AGENT, but fails whenever it is asked about `billing/tax`.
+const FAILS_ON_TAX: &str = r#"
+report="$1"; prompt="$2"
+if grep -q 'billing/tax' "$prompt"; then echo "no tax for you" >&2; exit 1; fi
+ids=$(grep -E '^### [0-9]+\. (added|modified|renamed)' "$prompt" | sed -E 's/.*`([^`]+)`.*/\1/' | sort -u)
+entries=""
+for id in $ids; do
+  f="src/$(echo "$id" | tr '/' '_').txt"
+  mkdir -p src
+  echo "implements $id" > "$f"
+  entries="$entries\"$id\":{\"status\":\"implemented\",\"files\":[\"$f\"]},"
+done
+entries=$(echo "$entries" | sed 's/,$//')
+printf '{"summary":"implemented by the fake agent","entities":{%s}}' "$entries" > "$report"
+"#;
+
+fn push_reviewer_commit(ci: &Ci, branch: &str, path: &str, text: &str) -> String {
+    ci.repo.git(&["fetch", "-q", "origin"]);
+    ci.repo.git(&[
+        "checkout",
+        "-q",
+        "-B",
+        "review",
+        &format!("origin/{branch}"),
+    ]);
+    ci.repo.write(path, text);
+    ci.repo.commit_all("reviewer commit");
+    ci.repo
+        .git(&["push", "-q", "origin", &format!("review:{branch}")]);
+    ci.only_branch_named(branch)
+}
+
+impl Ci {
+    fn only_branch_named(&self, branch: &str) -> String {
+        self.sync_branches()
+            .into_iter()
+            .find(|(b, _)| b == branch)
+            .map(|(_, t)| t)
+            .expect("branch exists")
+    }
+
+    fn merge_pr_into_main(&self, number: u64, branch: &str) {
+        self.repo.git(&["fetch", "-q", "origin"]);
+        self.repo.git(&["checkout", "-q", "main"]);
+        self.repo.git(&["reset", "-q", "--hard", "origin/main"]);
+        let tip = self.only_branch_named(branch);
+        self.repo.git(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            &tip,
+            "-m",
+            &format!("Merge #{number}"),
+        ]);
+        self.repo.git(&["push", "-q", "origin", "main"]);
+        self.close_pr(number, true, &tip);
+    }
+}
+
+#[test]
+fn a_failed_stack_keeps_the_prs_content() {
+    let ci = Ci::new(FAILS_ON_TAX);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "v1",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch, _) = ci.only_branch();
+    let reviewer_tip = push_reviewer_commit(&ci, &branch, "src/review_note.txt", "reviewer fix\n");
+    ci.repo.write(
+        "scripture/billing/tax.md",
+        &spec_entity("utility", "Tax", "Computes tax."),
+    );
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills monthly."),
+        "v2 with tax",
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let (_, tip) = ci.only_branch();
+    assert!(ci.is_ancestor(&reviewer_tip, &tip));
+    assert_eq!(
+        ci.repo
+            .git(&["show", &format!("{tip}:src/billing_invoice.txt")]),
+        "implements billing/invoice",
+        "the earlier implementation is still there"
+    );
+    assert_eq!(
+        ci.repo
+            .git(&["show", &format!("{tip}:src/review_note.txt")]),
+        "reviewer fix"
+    );
+    let pr = &ci.state()["prs"][0];
+    assert!(
+        pr["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "scripture:failed")
+    );
+    // Failure memory: the next run doesn't pay for the agent again.
+    let writes = ci.writes();
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    assert_eq!(ci.writes(), writes);
+}
+
+#[test]
+fn a_stacked_carrier_that_reverts_others_work_is_rejected() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "v1",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch, _) = ci.only_branch();
+    push_reviewer_commit(&ci, &branch, "src/security_fix.txt", "important\n");
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills monthly."),
+        "v2",
+    );
+    let dir = ci.implement();
+    assert!(ci.plan(&dir)["groups"][0]["stacked_on"].is_string());
+    ci.tamper_carrier(&dir, |wt| {
+        git_in(wt, &["rm", "-q", "src/security_fix.txt"]);
+    });
+    // Claim real work, so only the revert check can catch it.
+    let mut plan = ci.plan(&dir);
+    plan["groups"][0]["report"]["outcome"] = Value::String("implemented".into());
+    ci.write_plan(&dir, &plan);
+    let out = ci.run(&["publish", dir.to_str().unwrap()]);
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("reverts changes someone else made on the branch"),
+        "{}",
+        stderr(&out)
+    );
+    let (_, tip) = ci.only_branch();
+    assert_eq!(
+        ci.repo
+            .git(&["show", &format!("{tip}:src/security_fix.txt")]),
+        "important"
+    );
+}
+
+#[test]
+fn lock_only_conflicts_are_resolved_without_an_agent() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/a.md",
+        &spec_entity("utility", "A", "a"),
+        "a",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch_a, _) = ci.only_branch();
+    ci.push_spec(
+        "scripture/billing/b.md",
+        &spec_entity("utility", "B", "b"),
+        "b",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let branch_b = ci
+        .sync_branches()
+        .into_iter()
+        .map(|(b, _)| b)
+        .find(|b| *b != branch_a)
+        .unwrap();
+    let b_tip = ci.only_branch_named(&branch_b);
+    // #1 merges; #2's lock now conflicts with main (both added an entry).
+    ci.merge_pr_into_main(1, &branch_a);
+    let out = std::process::Command::new("git")
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "origin/main",
+            &b_tip,
+        ])
+        .current_dir(ci.repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("scripture/scripture.lock"),
+        "test setup: expected a lock conflict"
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("merged the base"), "{}", stderr(&out));
+    let new_tip = ci.only_branch_named(&branch_b);
+    assert!(ci.is_ancestor(&b_tip, &new_tip), "a fast-forward");
+    let lock = ci
+        .repo
+        .git(&["show", &format!("{new_tip}:scripture/scripture.lock")]);
+    assert!(
+        lock.contains("billing/a") && lock.contains("billing/b"),
+        "{lock}"
+    );
+    assert!(
+        !ci.repo
+            .git(&["show", "--name-only", "--format=", &new_tip])
+            .contains("src/"),
+        "no agent ran"
+    );
+    let clean = std::process::Command::new("git")
+        .args(["merge-tree", "--write-tree", "origin/main", &new_tip])
+        .current_dir(ci.repo.path())
+        .status()
+        .unwrap();
+    assert!(clean.success(), "the PR merges cleanly now");
+}
+
+#[test]
+fn an_absorbed_pr_waits_until_the_survivor_implements_it() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "invoice",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch_1, _) = ci.only_branch();
+    ci.push_spec(
+        "scripture/billing/refund.md",
+        &spec_entity("class", "Refund", "Refunds."),
+        "refund",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    // PR #1 can't be stacked on: someone edited the spec on its branch.
+    push_reviewer_commit(
+        &ci,
+        &branch_1,
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills, edited on the branch."),
+    );
+    ci.repo.git(&["checkout", "-q", "main"]);
+    ci.repo.git(&["reset", "-q", "--hard", "origin/main"]);
+    ci.repo.write(
+        "scripture/billing/refund.md",
+        &spec_entity("class", "Refund", "Refunds, partially."),
+    );
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills, with refunds."),
+        "bridging update",
+    );
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("waiting: combined into #1"),
+        "{}",
+        stderr(&out)
+    );
+    let st = ci.state();
+    let pr2 = st["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["number"] == 2)
+        .unwrap();
+    assert_eq!(pr2["open"], true, "not closed while #1 is held");
+    assert_eq!(ci.sync_branches().len(), 2);
+}
+
+#[test]
+fn rejection_memory_survives_a_set_that_grew_by_stacking() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/dunning.md",
+        &spec_entity("class", "Dunning", "Chases payments."),
+        "dunning",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (_, t1) = ci.only_branch();
+    ci.close_pr(1, false, &t1); // a reviewer rejects #1
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "invoice",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    assert_eq!(
+        ci.state()["prs"].as_array().unwrap().len(),
+        2,
+        "no re-run of #1"
+    );
+    // One update touches both: dunning stacks onto #2. Then #2 is rejected too.
+    ci.repo.write(
+        "scripture/billing/dunning.md",
+        &spec_entity("class", "Dunning", "Chases payments politely."),
+    );
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills, then chases."),
+        "invoice and dunning",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let st = ci.state();
+    let pr2 = st["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["number"] == 2)
+        .unwrap()
+        .clone();
+    assert!(
+        pr2["body"].as_str().unwrap().contains("billing/dunning"),
+        "{pr2}"
+    );
+    let branch_2 = pr2["head"].as_str().unwrap().to_string();
+    ci.close_pr(2, false, &ci.only_branch_named(&branch_2));
+    let writes = ci.writes();
+    let out = ci.run(&["reconcile"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        ci.writes(),
+        writes,
+        "the rejected state isn't reopened: {}",
+        stderr(&out)
+    );
+    assert_eq!(ci.state()["prs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn stacking_works_across_the_two_jobs() {
+    let ci = Ci::new(GOOD_AGENT);
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills."),
+        "v1",
+    );
+    assert_eq!(code(&ci.run(&["reconcile"])), 0);
+    let (branch, first) = ci.only_branch();
+    ci.repo.write(
+        "scripture/billing/tax.md",
+        &spec_entity("utility", "Tax", "Computes tax."),
+    );
+    ci.push_spec(
+        "scripture/billing/invoice.md",
+        &spec_entity("class", "Invoice", "Bills monthly."),
+        "v2",
+    );
+    let dir = ci.implement();
+    // Publish from a fresh clone.
+    let clone = ci.repo.home.path().join("publish-clone-stack");
+    git_in(
+        ci.repo.home.path(),
+        &[
+            "clone",
+            "-q",
+            ci.repo.home.path().join("origin.git").to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let env = ci.env();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_scripture"));
+    cmd.args(["publish", dir.to_str().unwrap()])
+        .current_dir(&clone)
+        .env("NO_COLOR", "1")
+        .env("RUNNER_TEMP", ci.repo.home.path().join("rt-stack"));
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let second = ci.only_branch_named(&branch);
+    assert!(ci.is_ancestor(&first, &second));
+    assert!(
+        ci.state()["prs"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("billing/tax")
     );
 }

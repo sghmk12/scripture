@@ -34,8 +34,10 @@ pub struct Observation {
     pub closed: Vec<PullRequest>,
     /// The tip's trailer marker if the tip is a bot commit, else the PR body marker.
     pub marker: Option<Marker>,
-    /// `merge-check(B, tip)` reports conflicts.
+    /// `merge-check(B, tip)` reports conflicts outside the lock.
     pub conflicts: bool,
+    /// `merge-check(B, tip)` reports conflicts, all of them in `scripture.lock`.
+    pub lock_conflict: bool,
     /// The set is in `--retry`.
     pub retry: bool,
     /// Why new changes can't be stacked onto the open PR's branch, if they can't.
@@ -59,6 +61,8 @@ pub enum Decision {
     Close,
     DeleteBranch,
     OpenPr,
+    /// Merge the base into the PR's branch, resolving lock-only conflicts; no agent.
+    MergeBase,
     /// Implement only what changed since the PR's branch, on top of it (fast-forward).
     Stack,
     /// Close this PR: its changes now belong to the set of PR `pr`.
@@ -82,6 +86,7 @@ impl Decision {
             Decision::Close => "close (superseded)".into(),
             Decision::DeleteBranch => "delete leftover branch".into(),
             Decision::OpenPr => "open PR for existing branch".into(),
+            Decision::MergeBase => "merge the base (resolve lock conflicts)".into(),
             Decision::Stack => "stack new changes onto the open PR".into(),
             Decision::Absorbed { pr, .. } => format!("combine into #{pr}"),
             Decision::Regenerate { cause, archive } => format!(
@@ -153,6 +158,9 @@ pub fn decide(o: &Observation, max_regenerations: u32) -> Decision {
         }
         let current = m.is_some_and(|m| m.desired == o.desired);
         if current && !o.retry {
+            if o.lock_conflict && o.unstackable.is_none() {
+                return Decision::MergeBase;
+            }
             if !foreign && o.conflicts {
                 return if m.is_some_and(|m| m.regenerations < max_regenerations) {
                     Decision::Regenerate {
@@ -540,35 +548,50 @@ mod tests {
                                 for marker_state in 0..3 {
                                     for blocked in bools {
                                         for stackable in bools {
-                                            let m = match marker_state {
-                                                0 => None,
-                                                1 => Some(marker(&desired('a'), 2, None)),
-                                                _ => Some(marker(&desired('z'), 0, None)),
-                                            };
-                                            let o = Observation {
-                                                desired: if empty {
-                                                    BTreeMap::new()
-                                                } else {
-                                                    desired('a')
-                                                },
-                                                blocked: if blocked {
-                                                    ["g/a".to_string()].into()
-                                                } else {
-                                                    BTreeSet::new()
-                                                },
-                                                branch_tip: Some("x".into()),
-                                                ahead,
-                                                human,
-                                                open_pr: open
-                                                    .then(|| pr(&[], String::new(), true, false)),
-                                                marker: m,
-                                                conflicts,
-                                                retry,
-                                                unstackable: (!stackable).then(|| "x".to_string()),
-                                                ..base()
-                                            };
-                                            if let Decision::Hold(why) = decide(&o, 2) {
-                                                assert!(open, "Hold without a PR ({why}): {o:?}");
+                                            for extra in 0..4 {
+                                                let m = match marker_state {
+                                                    0 => None,
+                                                    1 => Some(marker(&desired('a'), 2, None)),
+                                                    _ => Some(marker(&desired('z'), 0, None)),
+                                                };
+                                                let o = Observation {
+                                                    desired: if empty {
+                                                        BTreeMap::new()
+                                                    } else {
+                                                        desired('a')
+                                                    },
+                                                    blocked: if blocked {
+                                                        ["g/a".to_string()].into()
+                                                    } else {
+                                                        BTreeSet::new()
+                                                    },
+                                                    branch_tip: Some("x".into()),
+                                                    ahead,
+                                                    human,
+                                                    open_pr: open.then(|| {
+                                                        let labels: &[&str] = if extra == 1 {
+                                                            &[LABEL_REGENERATE]
+                                                        } else {
+                                                            &[]
+                                                        };
+                                                        pr(labels, String::new(), true, false)
+                                                    }),
+                                                    absorbed_into: (extra == 2)
+                                                        .then(|| ("s".to_string(), 9)),
+                                                    lock_conflict: extra == 3,
+                                                    marker: m,
+                                                    conflicts,
+                                                    retry,
+                                                    unstackable: (!stackable)
+                                                        .then(|| "x".to_string()),
+                                                    ..base()
+                                                };
+                                                if let Decision::Hold(why) = decide(&o, 2) {
+                                                    assert!(
+                                                        open,
+                                                        "Hold without a PR ({why}): {o:?}"
+                                                    );
+                                                }
                                             }
                                         }
                                     }

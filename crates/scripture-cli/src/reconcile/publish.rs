@@ -51,6 +51,8 @@ pub fn annotate(level: &str, message: &str) {
 pub fn run_command(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<u8> {
     let local = ctx.load()?;
     let git = local.require_git()?.clone();
+    // Change sets come from the base's history: a shallow clone would compute others.
+    super::require_full_history(&git)?;
     let cfg = &local.ws.config;
     let forge = forge_from_env(&git).code(FORGE)?;
     let base = if cfg.github.base.is_empty() {
@@ -250,8 +252,21 @@ fn expected_entries(changes: &[Change]) -> BTreeMap<String, Option<(String, Stri
     out
 }
 
+/// What a stacked carrier is validated against (sync model §8.6): `M`, the set's branch
+/// with the base merged in, and the work the stacked run was asked to do.
+pub struct StackCtx {
+    pub base: super::stack::StackBase,
+    /// The set's changes pending against `M`'s lock.
+    pub changes: Vec<Change>,
+    /// Paths changed on the branch by commits Scripture didn't make.
+    pub others: BTreeSet<String>,
+}
+
 /// Validates a carrier tree against `base_at` (sync model §8.6). `cfg` is the
-/// configuration at the observed base (never the plan's base).
+/// configuration at the observed base (never the plan's base). Structural rules cover
+/// the whole tree against the base; for a stack, sizes, `no_changes` and the lock
+/// predicate are measured against `M` instead, and others' changes on the branch must
+/// survive.
 pub fn validate_carrier(
     git: &Git,
     base_at: &BaseState,
@@ -259,20 +274,18 @@ pub fn validate_carrier(
     group: &str,
     carrier_tree: &str,
     outcome: Outcome,
-    stacked_on: Option<&str>,
+    stack: Option<&StackCtx>,
 ) -> Result<(), String> {
+    let e = |e: anyhow::Error| format!("{e:#}");
     let ws = &base_at.loaded.ws;
     let spec_prefix = ws.roots.spec_prefix.clone();
     let code_prefix = ws.roots.code_prefix.clone();
     let lock_path = format!("{spec_prefix}{LOCK_FILE}");
-    let base_tree = git.tree_of(&base_at.sha).map_err(|e| e.to_string())?;
+    let base_tree = git.tree_of(&base_at.sha).map_err(|x| x.to_string())?;
     let diff = git
         .diff_tree(&base_tree, carrier_tree, MAX_CHANGED_FILES)
-        .map_err(|e| e.to_string())?;
-    let globs = guard::protected_globs(cfg).map_err(|e| e.to_string())?;
-    let mut sizes = Vec::new();
-    let mut regular_changed: BTreeSet<String> = BTreeSet::new();
-    let mut code_changed = false;
+        .map_err(|x| x.to_string())?;
+    let globs = guard::protected_globs(cfg).map_err(e)?;
     for ch in &diff {
         if ch.path.contains('\u{FFFD}') {
             return Err(format!("{} is not valid UTF-8", ch.path));
@@ -299,6 +312,18 @@ pub fn validate_carrier(
                 ch.path
             ));
         }
+    }
+    // What this attempt changed: against the base, or against M for a stack.
+    let delta = match stack {
+        None => diff.clone(),
+        Some(st) => git
+            .diff_tree(&st.base.tree, carrier_tree, MAX_CHANGED_FILES)
+            .map_err(|x| x.to_string())?,
+    };
+    let mut sizes = Vec::new();
+    let mut regular_changed: BTreeSet<String> = BTreeSet::new();
+    let mut code_changed = false;
+    for ch in &delta {
         if ch.path != lock_path {
             code_changed = true;
         }
@@ -312,7 +337,7 @@ pub fn validate_carrier(
             }
         }
     }
-    let total = git.object_sizes(&sizes).map_err(|e| e.to_string())?;
+    let total = git.object_sizes(&sizes).map_err(|x| x.to_string())?;
     if total > cfg.github.max_diff_bytes {
         return Err(format!(
             "the carrier adds {total} bytes (limit {})",
@@ -322,7 +347,7 @@ pub fn validate_carrier(
     // No two paths in the carrier may collide on case-insensitive file systems.
     let paths = git
         .tree_paths(carrier_tree, 200_000)
-        .map_err(|e| e.to_string())?;
+        .map_err(|x| x.to_string())?;
     let mut folded = BTreeSet::new();
     for p in &paths {
         if !folded.insert(p.to_lowercase()) {
@@ -331,30 +356,49 @@ pub fn validate_carrier(
             ));
         }
     }
-    // A stack carries the PR's earlier code: only what this attempt changed counts.
-    let code_changed = match stacked_on {
-        None => code_changed,
-        Some(tip) => !stack_delta(git, tip, &base_at.sha, carrier_tree, &spec_prefix)
-            .map_err(|e| e.to_string())?
-            .is_empty(),
-    };
     if outcome == Outcome::NoChanges && code_changed {
         return Err("outcome no_changes, but the carrier changes code".into());
     }
+    // Others' work on a stacked branch must survive: a carrier may change those files,
+    // but not quietly put them back the way they were before the branch.
+    if let Some(st) = stack {
+        let others: Vec<&String> = st.others.iter().collect();
+        let mut names = Vec::new();
+        for p in &others {
+            names.push(format!("{carrier_tree}:{p}"));
+            names.push(format!("{}:{p}", st.base.merge_base));
+            names.push(format!("{}:{p}", st.base.tip));
+        }
+        let ids = git.object_ids(&names).map_err(|x| x.to_string())?;
+        for (p, v) in others.iter().zip(ids.chunks(3)) {
+            let (now, before_branch, on_branch) = (&v[0], &v[1], &v[2]);
+            if now == before_branch && on_branch != before_branch {
+                return Err(format!(
+                    "the carrier reverts changes someone else made on the branch ({p})"
+                ));
+            }
+        }
+    }
 
-    // Lock predicate.
-    let l0_text = git
-        .show_file(&base_at.sha, &lock_path)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let l0 = if l0_text.is_empty() {
-        Lockfile::default()
-    } else {
-        Lockfile::parse(&l0_text).map_err(|e| e.to_string())?
+    // Lock predicate: against the base's lock, or M's for a stack.
+    let (l0, l0_text) = match stack {
+        Some(st) => (st.base.lock.clone(), st.base.lock.to_canonical_string()),
+        None => {
+            let text = git
+                .show_file(&base_at.sha, &lock_path)
+                .map_err(|x| x.to_string())?
+                .unwrap_or_default();
+            let lock = if text.is_empty() {
+                Lockfile::default()
+            } else {
+                Lockfile::parse(&text).map_err(|x| x.to_string())?
+            };
+            (lock, text)
+        }
     };
     let l1_text = git
         .show_file(carrier_tree, &lock_path)
-        .map_err(|e| e.to_string())?
+        .map_err(|x| x.to_string())?
         .unwrap_or_default();
     if l1_text == l0_text {
         return Ok(()); // nothing recorded (e.g. all skipped, or the agent failed)
@@ -362,12 +406,18 @@ pub fn validate_carrier(
     if outcome == Outcome::AgentFailed {
         return Err("outcome agent_failed, but the carrier changes the lock".into());
     }
-    let l1 = Lockfile::parse(&l1_text).map_err(|e| format!("invalid lock in carrier: {e}"))?;
+    let l1 = Lockfile::parse(&l1_text).map_err(|x| format!("invalid lock in carrier: {x}"))?;
     if l1.to_canonical_string() != l1_text {
         return Err("the carrier's lock is not in canonical form".into());
     }
-    let mut changes = base_at.actionable(group);
-    changes.extend(base_at.cosmetic(group));
+    let changes: Vec<Change> = match stack {
+        Some(st) => st.changes.clone(),
+        None => {
+            let mut c = base_at.actionable(group);
+            c.extend(base_at.cosmetic(group));
+            c
+        }
+    };
     let expected = expected_entries(&changes);
     // For renames, code hints carry over from the `from` entry.
     let baseline: BTreeMap<String, Option<&LockEntry>> = changes
@@ -443,40 +493,6 @@ fn headline(changes: &[Change]) -> String {
         0 | 1 => format!("scripture: implement {first}"),
         n => format!("scripture: implement {first} (+{} more)", n - 1),
     }
-}
-
-/// Code paths a stacked carrier changes relative to the branch tip it builds on,
-/// leaving out spec files and content that merely arrived from merging the base.
-fn stack_delta(
-    git: &Git,
-    tip: &str,
-    base_sha: &str,
-    carrier_tree: &str,
-    spec_prefix: &str,
-) -> anyhow::Result<Vec<String>> {
-    let tip_tree = git.tree_of(tip)?;
-    let diff = git.diff_tree(&tip_tree, carrier_tree, MAX_CHANGED_FILES)?;
-    let candidates: Vec<&scripture_core::git::TreeChange> = diff
-        .iter()
-        .filter(|c| !guard::in_prefix(&c.path, spec_prefix))
-        .collect();
-    let names: Vec<String> = candidates
-        .iter()
-        .map(|c| format!("{base_sha}:{}", c.path))
-        .collect();
-    let at_base = git.object_ids(&names)?;
-    Ok(candidates
-        .iter()
-        .zip(at_base)
-        .filter(|(c, base_blob)| {
-            let from_base = match base_blob {
-                Some(b) => c.status != 'D' && *b == c.new_sha,
-                None => c.status == 'D',
-            };
-            !from_base
-        })
-        .map(|(c, _)| c.path.clone())
-        .collect())
 }
 
 fn title(changes: &[Change], outcome: Outcome) -> String {
@@ -556,7 +572,7 @@ pub fn publish(
 
     // Only change sets publish computed itself: plan-supplied names can't steer it.
     let branches = branch_groups(&git, remote, &prefix)?;
-    let open = open_sets(&git, forge, &branches, remote, &bot_email).code(FORGE)?;
+    let open = open_sets(&git, forge, &branches, remote, &b_sha, &bot_email).code(FORGE)?;
     base_state.assign(&git, &open)?;
     let mut groups: BTreeSet<String> = base_state.keys();
     groups.extend(branches.into_keys());
@@ -572,6 +588,9 @@ pub fn publish(
         }
     }
     let mut untracked: Vec<String> = Vec::new();
+    // Observe and decide everything first. Absorbed sets go last: each one closes only
+    // once the surviving PR implements its changes.
+    let mut planned = Vec::new();
     for g in &groups {
         // `retry` comes from the publisher's own (trusted) input, never from the plan.
         let (o, _) = observe(
@@ -585,6 +604,12 @@ pub fn publish(
         )
         .code(FORGE)?;
         let decision = decide(&o, cfg.github.max_regenerations);
+        planned.push((g.clone(), o, decision));
+    }
+    planned.sort_by_key(|(_, _, d)| matches!(d, Decision::Absorbed { .. }));
+    let lock_path = format!("{spec_prefix}{LOCK_FILE}");
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    for (g, o, decision) in &planned {
         let branch = super::observe::branch_name(&prefix, g);
         let label = decision.label();
         if dry_run {
@@ -644,8 +669,52 @@ pub fn publish(
                         }
                         Ok((format!("closed #{}", pr.number), OK, Tracked::Yes))
                     }
-                    Decision::Absorbed { pr: into, .. } => {
+                    Decision::MergeBase => {
+                        let pr = o.open_pr.as_ref().expect("merge-base needs a PR");
+                        let tip = o.branch_tip.as_deref().expect("merge-base needs a branch");
+                        let sb = super::stack::stack_base(&git, tip, &base_state.sha, &lock_path)?;
+                        let mut m = o.marker.clone().expect("merge-base needs a marker");
+                        m.attempted_at = crate::rundir::rfc3339_now();
+                        let message = format!(
+                            "Merge `{base}` into this change set\n\nResolves conflicts in scripture.lock; no code changes.\n\n{}\n",
+                            m.trailer()
+                        );
+                        let commit = git.commit_tree_with_parents(
+                            &sb.tree,
+                            &[tip, base_state.sha.as_str()],
+                            &message,
+                            identity,
+                            None,
+                        )?;
+                        push(&git, forge, remote, &commit, &branch, Some(tip), &prefix)?;
+                        comment_once(
+                            forge,
+                            pr.number,
+                            &format!("merge-base:{}", &base_state.sha[..12]),
+                            &format!(
+                                "Merged `{base}` into this branch to resolve conflicts in `scripture.lock`. No code changed."
+                            ),
+                        )?;
+                        Ok((
+                            "merged the base (lock conflicts resolved)".into(),
+                            OK,
+                            Tracked::Yes,
+                        ))
+                    }
+                    Decision::Absorbed {
+                        into: survivor,
+                        pr: into,
+                    } => {
                         let pr = o.open_pr.as_ref().expect("absorbed needs a PR");
+                        if !covered.contains(survivor) {
+                            return Ok((
+                                format!(
+                                    "waiting: combined into #{into} once it implements these changes"
+                                ),
+                                OK,
+                                Tracked::Yes,
+                            ));
+                        }
                         if let Some(tip) = &o.branch_tip {
                             // Others' commits are archived; Scripture's are in the PR.
                             if o.human {
@@ -658,7 +727,12 @@ pub fn publish(
                             pr,
                             g,
                             &format!(
-                                "Combined into #{into}: a spec update changed documents in both change sets, so they are implemented and merged together there."
+                                "Combined into #{into}: a spec update changed documents in both change sets, so #{into} now implements them all and merging it lands them together.{}",
+                                if o.human {
+                                    " Commits on this branch that Scripture didn't make are kept on its archive branch."
+                                } else {
+                                    ""
+                                }
                             ),
                         )?;
                         if let Some(tip) = &o.branch_tip {
@@ -749,7 +823,7 @@ pub fn publish(
                             base,
                             &prefix,
                             &base_state,
-                            &o,
+                            o,
                             source,
                             cause,
                             archive,
@@ -761,6 +835,22 @@ pub fn publish(
                     }
                 }
             })();
+        // A survivor that now implements its whole set lets absorbed sets close.
+        if let Ok((_, code, Tracked::Yes)) = &result {
+            let fine =
+                |outcome: &str| matches!(outcome, "implemented" | "no_changes" | "verify_failed");
+            let implements_all = match decision {
+                Decision::Stack | Decision::Regenerate { .. } => *code == OK || *code == VERIFY,
+                Decision::Refresh | Decision::MergeBase => o
+                    .marker
+                    .as_ref()
+                    .is_some_and(|m| m.desired == o.desired && fine(&m.outcome)),
+                _ => false,
+            };
+            if implements_all {
+                covered.insert(g.clone());
+            }
+        }
         match result {
             Ok((detail, code, tracked)) => {
                 worst = worst.max(code);
@@ -803,6 +893,8 @@ pub fn publish(
         }
     }
     print_table(&rows, "Scripture publish");
+    drop(base_state);
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(worst)
 }
 
@@ -990,16 +1082,106 @@ fn regenerate(
                     Tracked::No,
                 ));
             }
+            // Implement must have worked on the same change set publish computed.
+            if entry.desired.as_ref().is_some_and(|d| *d != desired) {
+                return Ok((
+                    "skipped: implement computed a different change set (picked up next run)"
+                        .into(),
+                    OK,
+                    Tracked::No,
+                ));
+            }
             let mut report = RunReport::from_untrusted(&entry.report);
             // Only entities of this group may appear in the published report.
             let known: BTreeSet<String> = desired.keys().cloned().collect();
             report.entities.retain(|id, _| known.contains(id));
             report.notes.retain(|id, _| known.contains(id));
             let tree = git.tree_of(&entry.carrier)?;
+            // A failed stack publishes failure memory that keeps the PR as it was; the
+            // carrier isn't used at all.
+            if let Some(tip) = stack_on
+                && report.outcome == Outcome::AgentFailed
+            {
+                let kept = git.tree_of(tip)?;
+                return publish_commit(
+                    git,
+                    forge,
+                    remote,
+                    base,
+                    prefix,
+                    base_state,
+                    o,
+                    base_at,
+                    &entry.base_sha,
+                    kept,
+                    report,
+                    Outcome::AgentFailed,
+                    None,
+                    cause,
+                    archive,
+                    stack_on,
+                    identity,
+                );
+            }
+            let stack_ctx = match stack_on {
+                None => None,
+                Some(tip) => {
+                    let lock_path = format!("{}{LOCK_FILE}", base_at.loaded.ws.roots.spec_prefix);
+                    let sb = match super::stack::stack_base(git, tip, &base_at.sha, &lock_path) {
+                        Ok(sb) => sb,
+                        Err(why) => {
+                            return Ok((
+                                format!("skipped: can't stack ({why:#}); picked up next run"),
+                                OK,
+                                Tracked::No,
+                            ));
+                        }
+                    };
+                    let ids = base_state
+                        .sets
+                        .get(g.as_str())
+                        .map(|s| s.ids.clone())
+                        .unwrap_or_default();
+                    let pending_vs_m = scripture_core::status::pending(
+                        &base_at.loaded.ws,
+                        &sb.lock,
+                        base_at.loaded.blobs(),
+                    );
+                    let ours = |c: &&Change| {
+                        ids.contains(c.id.as_str()) && !base_at.is_blocked(c.id.as_str())
+                    };
+                    let mut changes: Vec<Change> = pending_vs_m
+                        .actionable(cfg)
+                        .into_iter()
+                        .filter(ours)
+                        .cloned()
+                        .collect();
+                    changes.extend(
+                        pending_vs_m
+                            .auto_lockable(cfg)
+                            .into_iter()
+                            .filter(ours)
+                            .cloned(),
+                    );
+                    Some(StackCtx {
+                        others: super::stack::others_paths(git, &base_at.sha, tip, identity.1)?,
+                        base: sb,
+                        changes,
+                    })
+                }
+            };
             let validation = if report.outcome == Outcome::Printed {
                 Err("the outcome is `printed`; the print runner implements nothing".to_string())
             } else {
-                validate_carrier(git, base_at, cfg, g, &tree, report.outcome, stack_on)
+                validate_carrier(
+                    git,
+                    base_at,
+                    cfg,
+                    g,
+                    &tree,
+                    report.outcome,
+                    stack_ctx.as_ref(),
+                )
             };
             match validation {
                 Ok(()) => {
@@ -1022,6 +1204,37 @@ fn regenerate(
             }
         }
     };
+    publish_commit(
+        git, forge, remote, base, prefix, base_state, o, base_at, &base_sha, tree, report, outcome,
+        rejection, cause, archive, stack_on, identity,
+    )
+}
+
+/// Builds Scripture's own commit for a set (marker, message, parents), renders the PR,
+/// scans everything outgoing, pushes with a lease and updates the PR.
+#[allow(clippy::too_many_arguments)]
+fn publish_commit(
+    git: &Git,
+    forge: &dyn Forge,
+    remote: &str,
+    base: &str,
+    prefix: &str,
+    base_state: &BaseState,
+    o: &super::decide::Observation,
+    base_at: &BaseState,
+    base_sha: &str,
+    tree: String,
+    report: RunReport,
+    outcome: Outcome,
+    rejection: Option<String>,
+    cause: Cause,
+    archive: bool,
+    stack_on: Option<&str>,
+    identity: (&str, &str),
+) -> anyhow::Result<(String, u8, Tracked)> {
+    let g = &o.group;
+    let cfg = base_state.config();
+    let desired = base_state.desired(g);
     let regenerations = match cause {
         Cause::Conflict => o.marker.as_ref().map(|m| m.regenerations + 1).unwrap_or(1),
         _ => 0,
@@ -1053,11 +1266,11 @@ fn regenerate(
     // merge of the base when it carries the agent's work, or (failure memory) a plain
     // commit that changes nothing.
     let parents: Vec<&str> = match stack_on {
-        None => vec![base_sha.as_str()],
-        Some(tip) if outcome == Outcome::AgentFailed || git.is_ancestor(&base_sha, tip)? => {
+        None => vec![base_sha],
+        Some(tip) if outcome == Outcome::AgentFailed || git.is_ancestor(base_sha, tip)? => {
             vec![tip]
         }
-        Some(tip) => vec![tip, base_sha.as_str()],
+        Some(tip) => vec![tip, base_sha],
     };
     let commit = git.commit_tree_with_parents(&tree, &parents, &message, identity, None)?;
     let mut shown = report.clone();
@@ -1075,7 +1288,7 @@ fn regenerate(
     let pr_body = body::render(
         &base_at.loaded.ws,
         forge,
-        &base_sha,
+        base_sha,
         g,
         &changes,
         updates,
@@ -1093,7 +1306,7 @@ fn regenerate(
             // Only what this commit adds: the base, or the branch it stacks on.
             &match stack_on {
                 Some(tip) => git.tree_of(tip)?,
-                None => git.tree_of(&base_sha)?,
+                None => git.tree_of(base_sha)?,
             },
             &tree,
             &secrets,

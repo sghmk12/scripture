@@ -7,6 +7,7 @@ pub mod observe;
 pub mod plan_file;
 pub mod publish;
 pub mod sets;
+pub mod stack;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use scripture_core::git::Git;
-use scripture_core::lock::{LOCK_FILE, Lockfile};
+use scripture_core::lock::LOCK_FILE;
 use scripture_core::status::{Change, pending};
 
 use self::decide::{Observation, decide};
@@ -95,6 +96,25 @@ pub fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     Ok(Duration::from_secs(total))
 }
 
+/// Change sets are computed from the base's history, so every reconcile command needs a
+/// full clone and a git that has `merge-tree --write-tree`.
+pub fn require_full_history(git: &Git) -> anyhow::Result<()> {
+    if git.is_shallow().unwrap_or(false) {
+        return Err(fail(
+            USAGE,
+            "this needs full history (actions/checkout with fetch-depth: 0)",
+        ));
+    }
+    let (maj, min) = Git::version().unwrap_or((0, 0));
+    if (maj, min) < (2, 38) {
+        return Err(fail(
+            USAGE,
+            format!("git ≥ 2.38 is required (found {maj}.{min})"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn temp_root() -> PathBuf {
     std::env::var_os("RUNNER_TEMP")
         .filter(|v| !v.is_empty())
@@ -154,19 +174,7 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
     if prefix.trim().is_empty() {
         return Err(fail(USAGE, "github.branch_prefix must not be empty"));
     }
-    if git.is_shallow().unwrap_or(false) {
-        return Err(fail(
-            USAGE,
-            "reconcile needs full history (actions/checkout with fetch-depth: 0)",
-        ));
-    }
-    let (maj, min) = Git::version().unwrap_or((0, 0));
-    if (maj, min) < (2, 38) {
-        return Err(fail(
-            USAGE,
-            format!("git ≥ 2.38 is required (found {maj}.{min})"),
-        ));
-    }
+    require_full_history(&git)?;
     let forge = forge_from_env(&git).code(FORGE)?;
     let base = match args
         .base
@@ -185,7 +193,15 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
     let bcfg = base_state.config().clone();
     let (bot_name, bot_email) = bot_identity(&bcfg, forge.as_ref())?;
     let branches = branch_groups(&git, &args.remote, &prefix)?;
-    let open = open_sets(&git, forge.as_ref(), &branches, &args.remote, &bot_email).code(FORGE)?;
+    let open = open_sets(
+        &git,
+        forge.as_ref(),
+        &branches,
+        &args.remote,
+        &b_sha,
+        &bot_email,
+    )
+    .code(FORGE)?;
     base_state.assign(&git, &open)?;
     let kind = args.runner.map(Into::into).unwrap_or(bcfg.agent.runner);
     if kind == scripture_core::config::RunnerKind::Print && !args.dry_run {
@@ -271,7 +287,16 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
             continue;
         }
         let over_deadline = deadline.is_some_and(|d| Instant::now() + worst_case > d);
-        let n = base_state.actionable(&o.group).len();
+        // A stack's work is its delta, not the whole set.
+        let n = match decision {
+            decide::Decision::Stack => o
+                .desired
+                .iter()
+                .filter(|(id, d)| o.marker.as_ref().and_then(|m| m.desired.get(*id)) != Some(*d))
+                .count()
+                .max(1),
+            _ => base_state.actionable(&o.group).len(),
+        };
         let deferral = if agent_groups >= bcfg.github.max_groups_per_run
             || over_deadline
             || spent >= bcfg.agent.max_run_budget_usd
@@ -389,6 +414,8 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
         Phase::Implement => {
             let out = out_dir;
             write_plan(&git, &plan, &out)?;
+            drop(base_state);
+            let _ = std::fs::remove_dir_all(&tmp);
             print_table(&rows, "Scripture reconcile (implement)");
             anstream::eprintln!(
                 "  {}",
@@ -398,10 +425,11 @@ pub fn run(ctx: &Ctx, args: ReconcileArgs) -> anyhow::Result<u8> {
         }
         Phase::All => {
             print_table(&rows, "Scripture reconcile (implement)");
+            drop(base_state);
+            let _ = std::fs::remove_dir_all(&tmp);
             if args.dry_run {
                 return Ok(OK);
             }
-            drop(base_state);
             publish::publish(
                 ctx,
                 &git,
@@ -468,78 +496,9 @@ pub fn failed_entry(
         base_sha: base.sha.clone(),
         carrier,
         stacked_on: stacked_on.map(str::to_string),
+        desired: Some(base.desired(group)),
         report: serde_json::to_value(&report)?,
     })
-}
-
-/// Merges the set's branch (`tip`) into the worktree at the base, committing the merge
-/// as the bot. Conflicts in the lock are resolved: the base's lock plus the entries the
-/// branch itself changed. Any other conflict is an error (decide holds such sets).
-fn merge_branch_into(
-    wt: &Git,
-    base_sha: &str,
-    tip: &str,
-    lock_path: &str,
-    identity: (&str, &str),
-) -> anyhow::Result<()> {
-    let merge = wt.run_env(
-        &["merge", "--no-ff", "--no-commit", "--no-edit", tip],
-        &[
-            ("GIT_AUTHOR_NAME".into(), identity.0.into()),
-            ("GIT_AUTHOR_EMAIL".into(), identity.1.into()),
-            ("GIT_COMMITTER_NAME".into(), identity.0.into()),
-            ("GIT_COMMITTER_EMAIL".into(), identity.1.into()),
-        ],
-    );
-    if merge.is_err() {
-        let conflicted = wt.run(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
-        let conflicted: Vec<&str> = conflicted.split('\0').filter(|p| !p.is_empty()).collect();
-        if conflicted.is_empty() || conflicted.iter().any(|p| *p != lock_path) {
-            let _ = wt.run(&["merge", "--abort"]);
-            anyhow::bail!(
-                "merging the base into the set's branch conflicts in {}",
-                conflicted.join(", ")
-            );
-        }
-        let read = |rev: &str| -> anyhow::Result<Lockfile> {
-            Ok(match wt.show_file(rev, lock_path)? {
-                Some(t) if !t.trim().is_empty() => Lockfile::parse(&t)?,
-                _ => Lockfile::default(),
-            })
-        };
-        let mb = wt
-            .merge_base(base_sha, tip)?
-            .ok_or_else(|| anyhow::anyhow!("no merge base"))?;
-        let (on_base, at_mb, on_branch) = (read(base_sha)?, read(&mb)?, read(tip)?);
-        let mut merged = on_base;
-        let ids: BTreeSet<String> = at_mb
-            .entries
-            .keys()
-            .chain(on_branch.entries.keys())
-            .cloned()
-            .collect();
-        for id in ids {
-            let (before, after) = (at_mb.get(&id), on_branch.get(&id));
-            if before != after {
-                match after {
-                    Some(e) => merged.set(&id, e.clone()),
-                    None => {
-                        merged.remove(&id);
-                    }
-                }
-            }
-        }
-        std::fs::write(wt.root().join(lock_path), merged.to_canonical_string())?;
-        wt.add_paths(&[lock_path.to_string()])?;
-    }
-    if wt.rev_parse("MERGE_HEAD")?.is_some() {
-        wt.commit(
-            "Merge the base into the change set's branch",
-            Some(identity),
-            false,
-        )?;
-    }
-    Ok(())
 }
 
 /// Runs the apply transaction for `group` in a fresh worktree of the base, and commits
@@ -558,20 +517,29 @@ fn regenerate(
     stack_on: Option<&str>,
     ctx: &Ctx,
 ) -> anyhow::Result<PlanGroup> {
+    let spec_prefix = base.loaded.ws.roots.spec_prefix.clone();
+    // Stacking starts from M, the set's branch with the base merged in (the same
+    // definition publish validates against), so the agent builds on the PR's code and
+    // anyone's commits there instead of starting over.
+    let start = match stack_on {
+        None => base.sha.clone(),
+        Some(tip) => {
+            let sb = stack::stack_base(git, tip, &base.sha, &format!("{spec_prefix}{LOCK_FILE}"))?;
+            git.commit_tree_with_parents(
+                &sb.tree,
+                &[base.sha.as_str(), tip],
+                "Merge the base into the change set's branch",
+                identity,
+                None,
+            )?
+        }
+    };
     let wt = TempWorktree::create(
         git,
-        &base.sha,
+        &start,
         tmp,
         &format!("wt-{}", observe::branch_name("", group).replace('/', "-")),
     )?;
-    let spec_prefix = base.loaded.ws.roots.spec_prefix.clone();
-    if let Some(tip) = stack_on {
-        // Stacking: start from the set's branch with the base merged in, so the agent
-        // builds on the PR's code (and anyone's commits there) instead of from scratch.
-        let lock_path = format!("{spec_prefix}{LOCK_FILE}");
-        let hardened = wt.git.hardened(&tmp.join("empty-hooks"));
-        merge_branch_into(&hardened, &base.sha, tip, &lock_path, identity)?;
-    }
     let loaded = load_at(&wt.path.join(spec_prefix.trim_end_matches('/')))?;
     let wt_git = wt.git.clone();
     let cfg = &loaded.ws.config;
@@ -670,6 +638,7 @@ fn regenerate(
         base_sha: base.sha.clone(),
         carrier,
         stacked_on: stack_on.map(str::to_string),
+        desired: Some(base.desired(group)),
         report: serde_json::to_value(&tx.report)?,
     })
 }
@@ -690,11 +659,12 @@ fn write_plan(git: &Git, plan: &PlanFile, out: &std::path::Path) -> anyhow::Resu
     for g in &plan.groups {
         args.push(carrier_ref(&g.group));
     }
-    // Prerequisites the publisher already has: the bases, and stacked branches' tips.
+    // Only the bases are prerequisites: a stacked branch's commits travel in the bundle,
+    // so it imports even if the branch moved or vanished between the jobs.
     for have in plan
         .groups
         .iter()
-        .flat_map(|g| std::iter::once(g.base_sha.clone()).chain(g.stacked_on.clone()))
+        .map(|g| g.base_sha.clone())
         .collect::<BTreeSet<_>>()
     {
         args.push(format!("^{have}"));

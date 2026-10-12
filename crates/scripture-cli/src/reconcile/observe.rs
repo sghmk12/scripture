@@ -118,7 +118,11 @@ impl BaseState {
 
     /// Splits the pending changes into change sets (sync model §8.1), given the sets
     /// whose PRs are open.
-    pub fn assign(&mut self, git: &Git, open: &[OpenSet]) -> anyhow::Result<()> {
+    pub fn assign(
+        &mut self,
+        git: &Git,
+        (open, rejected): &(Vec<OpenSet>, Vec<OpenSet>),
+    ) -> anyhow::Result<()> {
         let mode = self.config().sync.group_by;
         let spec_prefix = self.loaded.ws.roots.spec_prefix.clone();
         let computed = sets::compute(
@@ -128,6 +132,7 @@ impl BaseState {
             mode,
             &self.report.changes,
             open,
+            rejected,
         )?;
         self.adopt(computed);
         Ok(())
@@ -211,42 +216,71 @@ impl BaseState {
     }
 }
 
-/// Open change sets: bot branches whose PR is open, with the ids their marker covers.
+/// The marker of the newest Scripture commit in `commits` (`base..tip`, oldest first)
+/// for set `key`. Only these trailers are trusted for set membership: PR bodies can be
+/// edited by anyone with write access.
+pub fn last_bot_marker(
+    git: &Git,
+    commits: &[CommitInfo],
+    bot_email: &str,
+    key: &str,
+) -> Option<Marker> {
+    commits
+        .iter()
+        .rev()
+        .filter(|c| is_bot(c, bot_email))
+        .find_map(|c| {
+            marker::from_message(
+                &git.run(&["log", "-1", "--format=%B", &c.sha])
+                    .unwrap_or_default(),
+            )
+            .filter(|m| m.group == key)
+        })
+}
+
+/// Change sets with a branch: those whose PR is open (with the ids their newest bot
+/// trailer covers), and those whose last PR a reviewer closed unmerged (with the ids
+/// its marker covered), which keep their keys so rejection memory is found again.
 pub fn open_sets(
     git: &Git,
     forge: &dyn Forge,
     branches: &BTreeMap<String, String>,
     remote: &str,
+    base_sha: &str,
     bot_email: &str,
-) -> anyhow::Result<Vec<OpenSet>> {
-    let mut out = Vec::new();
+) -> anyhow::Result<(Vec<OpenSet>, Vec<OpenSet>)> {
+    let mut open = Vec::new();
+    let mut rejected = Vec::new();
     for (key, branch) in branches {
-        let Some(pr) = forge.find_open_pr(branch)? else {
-            continue;
-        };
         let tip = git.rev_parse(&format!("refs/remotes/{remote}/{branch}"))?;
-        let tip_marker = tip.as_deref().and_then(|t| {
-            let info = git.commit_info(t).ok().flatten()?;
-            if !is_bot(&info, bot_email) {
-                return None;
-            }
-            marker::from_message(
-                &git.run(&["log", "-1", "--format=%B", t])
+        if let Some(pr) = forge.find_open_pr(branch)? {
+            let commits = match &tip {
+                Some(t) => git.log_commits(&format!("{base_sha}..{t}"))?,
+                None => Vec::new(),
+            };
+            open.push(OpenSet {
+                key: key.clone(),
+                pr: pr.number,
+                ids: last_bot_marker(git, &commits, bot_email, key)
+                    .map(|m| m.desired.into_keys().collect())
                     .unwrap_or_default(),
-            )
-        });
-        let marker = tip_marker
-            .or_else(|| marker::from_body(&pr.body))
-            .filter(|m| &m.group == key);
-        out.push(OpenSet {
-            key: key.clone(),
-            pr: pr.number,
-            ids: marker
-                .map(|m| m.desired.into_keys().collect())
-                .unwrap_or_default(),
-        });
+            });
+            continue;
+        }
+        let closed = forge.closed_prs(branch)?;
+        if let Some((pr, m)) = closed.iter().find_map(|p| {
+            let m =
+                marker::from_body(&p.body).filter(|m| &m.group == key && m.closed_by.is_none())?;
+            (!p.merged).then_some((p, m))
+        }) {
+            rejected.push(OpenSet {
+                key: key.clone(),
+                pr: pr.number,
+                ids: m.desired.into_keys().collect(),
+            });
+        }
     }
-    Ok(out)
+    Ok((open, rejected))
 }
 
 /// `<prefix>sync/<g'>` (sync model §8.1).
@@ -363,36 +397,30 @@ pub fn observe(
     } else {
         Vec::new()
     };
-    let tip_marker: Option<Marker> = match &tip {
-        Some(t) if !commits.is_empty() => {
-            let info = git.commit_info(t).ok().flatten();
-            if info.is_some_and(|c| is_bot(&c, bot_email)) {
-                marker::from_message(
-                    &git.run(&["log", "-1", "--format=%B", t])
-                        .unwrap_or_default(),
-                )
-                .filter(|m| m.group == group)
-            } else {
-                None
-            }
+    // The newest Scripture commit's trailer; the PR body only if the branch has none.
+    let marker = last_bot_marker(git, &commits, bot_email, group).or_else(|| {
+        if commits.iter().any(|c| is_bot(c, bot_email)) {
+            return None;
         }
-        _ => None,
-    };
-    let marker = tip_marker.or_else(|| {
         open_pr
             .as_ref()
             .and_then(|p| marker::from_body(&p.body))
             .filter(|m| m.group == group)
     });
     let desired = base.desired(group);
-    let conflicts = match (&tip, &open_pr) {
-        (Some(t), Some(_)) if !human && marker.as_ref().is_some_and(|m| m.desired == desired) => {
-            matches!(git.merge_check(&base.sha, t)?, MergeCheck::Conflicts(_))
-        }
-        _ => false,
+    let lock_path = format!("{}{LOCK_FILE}", base.loaded.ws.roots.spec_prefix);
+    // Code conflicts with the base, or conflicts confined to the lock (which Scripture
+    // resolves itself, without an agent).
+    let (conflicts, lock_conflict) = match (&tip, &open_pr) {
+        (Some(t), Some(_)) => match git.merge_check(&base.sha, t)? {
+            MergeCheck::Clean => (false, false),
+            MergeCheck::Conflicts(files) if files.iter().all(|f| *f == lock_path) => (false, true),
+            MergeCheck::Conflicts(_) => (true, false),
+        },
+        _ => (false, false),
     };
     let unstackable = match (&tip, &open_pr) {
-        (Some(t), Some(_)) => stack_blocker(git, base, t)?,
+        (Some(t), Some(_)) => stack_blocker(git, base, t, bot_email)?,
         _ => None,
     };
     let absorbed_into = base.sets.values().find_map(|s| {
@@ -413,6 +441,7 @@ pub fn observe(
         closed,
         marker,
         conflicts,
+        lock_conflict,
         retry,
         unstackable,
         absorbed_into,
@@ -420,29 +449,30 @@ pub fn observe(
     Ok((obs, Some(branch)))
 }
 
-/// Why new changes can't be stacked onto the branch at `tip`, if they can't: the branch
-/// itself changes spec or protected files, or merging the base into it conflicts
-/// outside the lock (lock conflicts are resolved by Scripture).
-pub fn stack_blocker(git: &Git, base: &BaseState, tip: &str) -> anyhow::Result<Option<String>> {
+/// Why new changes can't be stacked onto the branch at `tip`, if they can't: someone
+/// else's commits there change spec files, the lock or protected paths, or merging the
+/// base conflicts outside the lock (lock conflicts are resolved by Scripture).
+pub fn stack_blocker(
+    git: &Git,
+    base: &BaseState,
+    tip: &str,
+    bot_email: &str,
+) -> anyhow::Result<Option<String>> {
     let spec_prefix = &base.loaded.ws.roots.spec_prefix;
     let lock_path = format!("{spec_prefix}{LOCK_FILE}");
     let globs = crate::guard::protected_globs(base.config())?;
-    if let Some(mb) = git.merge_base(&base.sha, tip)? {
-        let changed = git.run(&["diff", "--name-only", "-z", &mb, tip])?;
-        let bad: Vec<&str> = changed
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .filter(|p| {
-                (crate::guard::in_prefix(p, spec_prefix) && *p != lock_path) || globs.is_match(p)
-            })
-            .take(5)
-            .collect();
-        if !bad.is_empty() {
-            return Ok(Some(format!(
-                "the branch changes spec or protected files ({})",
-                bad.join(", ")
-            )));
-        }
+    let others = super::stack::others_paths(git, &base.sha, tip, bot_email)?;
+    let bad: Vec<&str> = others
+        .iter()
+        .map(String::as_str)
+        .filter(|p| crate::guard::in_prefix(p, spec_prefix) || globs.is_match(p))
+        .take(5)
+        .collect();
+    if !bad.is_empty() {
+        return Ok(Some(format!(
+            "commits on the branch change spec, lock or protected files ({})",
+            bad.join(", ")
+        )));
     }
     if let MergeCheck::Conflicts(files) = git.merge_check(&base.sha, tip)? {
         let real: Vec<&str> = files
