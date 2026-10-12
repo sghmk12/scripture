@@ -11,13 +11,14 @@ spike gate are in [docs/plan/07](../../docs/plan/07-desktop-gui.md).
 
 ### Principles
 
-- **Read-only.** The app never writes to the repository.
+- **Read-only.** The app never writes to the repository. The one command it runs,
+  `scripture sets` (for merge status), only fetches from the remote.
 - **Never blocks.** IO runs off the UI thread. The UI renders from an immutable
   snapshot that is swapped atomically.
 - **Reactive repaint only.** Nothing repaints without input, a reload, or a running
   layout animation.
 - **Same truth as the CLI.** Diagnostics, relations and pending changes all come from
-  `scripture-core`.
+  `scripture-core`. Change sets and their merge status come from `scripture sets`.
 
 ### Launch
 
@@ -48,7 +49,7 @@ Docs, Graph and Changes, and ⌘R or F5 forces a reload.
 | Entity link | Navigate in-app (push history); scroll to the anchor's heading if present |
 | Anchor | Scroll within the entity |
 | File link | Open in the configured editor (`{path}`, `{line}` template), else the OS handler |
-| External | Open in the default browser |
+| External (including a change set's PR number) | Open in the default browser |
 | Broken | Rendered struck through, with the reason as a tooltip; a click only shows the reason in a toast |
 
 Anchors use the same GitHub-compatible slugs as validation (spec format §3.2).
@@ -64,7 +65,11 @@ Anchors use the same GitHub-compatible slugs as validation (spec format §3.2).
   Click selects; double-click opens in Docs. Pan and zoom. A focus mode shows the
   n-hop neighbourhood (default 2).
 - **Changes.** Pending changes, with a semantic summary and a coloured unified diff.
-  Old content is fetched lazily by digest.
+  Old content is fetched lazily by digest. The list groups changes by change set: each
+  header shows the set's PR link, merge status and spec updates, and edits in no set
+  are listed last. The data comes from `scripture sets`, run in the background. When
+  it is unavailable, the list falls back to the flat list by kind, with one muted line
+  saying why (see the [changes view](changes-view.md)).
 - **Diagnostics panel.** Filterable by severity. Clicking navigates to the entity
   (and to the section containing the line, when known).
 - **Quick open** (⌘P / Ctrl+P). Fuzzy search over ids and titles; Enter opens.
@@ -84,3 +89,6 @@ both backgrounds. The content column is capped at 820 px. AccessKit is enabled.
 
 - [ ] `egui_kittest` tests cover each link class, back/forward, quick open, and reload on file change.
 - [ ] `--measure-startup` on this repository: first frame < 300 ms, 0 idle repaints.
+- [ ] The Changes view shows each change set's merge status from `scripture sets`.
+      Without the CLI, git, a token or the network, it shows the flat list with a
+      one-line reason, never a modal, and the UI thread never waits on the command.

@@ -5,14 +5,16 @@
 //!
 //! Threads: the UI thread renders from an immutable [`state::Snapshot`]; the loader
 //! thread ([`loader`]) builds snapshots and reads old blobs; a watcher thread turns
-//! file-system events into debounced reload requests. The UI never performs blocking
-//! IO.
+//! file-system events into debounced reload requests; short-lived threads run
+//! `scripture sets` for the Changes view's merge status ([`sets`]). The UI never
+//! performs blocking IO.
 
 pub mod app;
 pub mod layout;
 pub mod links;
 pub mod loader;
 pub mod nav;
+pub mod sets;
 pub mod state;
 pub mod theme;
 pub mod views;

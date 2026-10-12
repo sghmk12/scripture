@@ -12,6 +12,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::loader::{LoaderHandle, Request, Response};
+use crate::sets::{SetsLoader, SetsRequest, SetsRunner, SetsStatus};
 use crate::state::{AppState, BlobState, LoadStatus, Mode, QuickOpenState, ToastKind};
 use crate::theme;
 use crate::views::changes::ChangesState;
@@ -39,6 +40,8 @@ pub struct StartOptions {
     pub watch: bool,
     /// Overrides how files are opened (for tests).
     pub opener: Option<Opener>,
+    /// Overrides how `scripture sets` is run (for tests); `None` runs the installed CLI.
+    pub sets_runner: Option<SetsRunner>,
 }
 
 impl Default for StartOptions {
@@ -49,6 +52,7 @@ impl Default for StartOptions {
             started: Instant::now(),
             watch: true,
             opener: None,
+            sets_runner: None,
         }
     }
 }
@@ -92,6 +96,8 @@ pub struct ScriptureApp {
     /// `SCRIPTURE_DEBUG_REPAINT=1`: log why each frame was painted.
     debug_repaint: bool,
     opener: Option<Opener>,
+    /// Change sets and merge status for the Changes view (`scripture sets`).
+    sets: SetsLoader,
 }
 
 impl ScriptureApp {
@@ -106,6 +112,11 @@ impl ScriptureApp {
     fn with_context(ctx: &egui::Context, persisted: Persisted, opts: StartOptions) -> Self {
         theme::install(ctx);
         let loader = LoaderHandle::spawn(ctx.clone(), opts.watch);
+        let runner = opts
+            .sets_runner
+            .clone()
+            .unwrap_or_else(crate::sets::default_runner);
+        let sets = SetsLoader::new(ctx.clone(), runner);
         let mut state = AppState::default();
         if let Some(path) = &opts.path {
             state.load = LoadStatus::Loading(path.clone());
@@ -133,6 +144,7 @@ impl ScriptureApp {
             title: String::new(),
             debug_repaint: std::env::var_os("SCRIPTURE_DEBUG_REPAINT").is_some(),
             opener: opts.opener,
+            sets,
         }
     }
 
@@ -162,6 +174,16 @@ impl ScriptureApp {
     /// The node selected in Graph mode.
     pub fn graph_selection(&self) -> Option<&scripture_core::EntityId> {
         self.graph.selected.as_ref()
+    }
+
+    /// What the Changes view knows about change sets and their merge status.
+    pub fn sets_status(&self) -> &SetsStatus {
+        self.sets.status()
+    }
+
+    /// How many times `scripture sets` has been started.
+    pub fn sets_runs(&self) -> u64 {
+        self.sets.runs()
     }
 
     /// Navigates to an entity (as a link click would).
@@ -204,8 +226,10 @@ impl ScriptureApp {
                             Some((Instant::now(), snap.build_time, snap.ws.entities().len()));
                     }
                     let root_key = snap.ws.roots.spec_root.display().to_string();
+                    let sets_request = SetsRequest::for_snapshot(&snap);
                     self.state.apply_snapshot(snap);
                     if self.state.workspace_changed {
+                        self.sets.open(sets_request);
                         self.graph.reset_workspace();
                         self.docs = DocsState::default();
                         self.changes = ChangesState::default();
@@ -215,6 +239,9 @@ impl ScriptureApp {
                                 .expanded
                                 .extend(saved.iter().map(|s| s.as_str().into()));
                         }
+                    } else {
+                        // A rebuild (watcher or explicit reload): re-check only if due.
+                        self.sets.rebuilt();
                     }
                     if let Some(snap) = &self.state.snapshot {
                         self.docs.retain_current(snap);
@@ -314,6 +341,7 @@ impl ScriptureApp {
                 Action::Reload => {
                     if self.state.snapshot.is_some() {
                         self.loader.send(Request::Reload);
+                        self.sets.explicit_reload();
                     }
                 }
                 Action::SetMode(m) => {
@@ -350,6 +378,7 @@ impl ScriptureApp {
                     self.state = AppState::default();
                     self.graph.reset_workspace();
                     self.docs = DocsState::default();
+                    self.sets.close();
                 }
             }
         }
@@ -432,7 +461,8 @@ impl ScriptureApp {
                 ctx.repaint_causes()
             );
         }
-        let arrived = self.poll_loader(&ctx);
+        // Not `||`: both must be polled every frame.
+        let arrived = self.poll_loader(&ctx) | self.sets.poll();
         let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
         let mut actions = Vec::new();
         self.shortcuts(&ctx, &mut actions);
@@ -688,6 +718,7 @@ impl ScriptureApp {
                         &snap,
                         self.state.selected_change.as_ref(),
                         &self.state.blob_cache,
+                        self.sets.status(),
                         &mut self.changes,
                         actions,
                         &mut requests,

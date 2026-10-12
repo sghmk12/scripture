@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 scripture-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 eframe = { version = "0.36", features = ["persistence"] }
 egui_commonmark = "0.25"
 egui_extras = { version = "0.36", features = ["file", "image", "svg"] }

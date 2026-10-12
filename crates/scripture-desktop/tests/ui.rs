@@ -6,13 +6,16 @@
 //! `tests/snapshots/` and compared on later runs (`UPDATE_SNAPSHOTS=force` to refresh).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, PointerButton, accesskit::Role};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
+use scripture_desktop::sets::{RunError, RunOutput, SetsRunner, SetsStatus, Unavailable};
 use scripture_desktop::state::Mode;
+use scripture_desktop::views::changes::UNGROUPED_TITLE;
 use scripture_desktop::{ScriptureApp, StartOptions};
 
 const README: &str = "\
@@ -148,10 +151,35 @@ fn fixture_with(long: bool) -> Fixture {
 
 type Opened = Arc<Mutex<Vec<(PathBuf, Option<u32>)>>>;
 
+/// A `scripture sets` runner with a canned result; also counts its calls. Tests never
+/// run an installed CLI.
+fn canned_sets(result: Result<RunOutput, RunError>) -> (SetsRunner, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let runner: SetsRunner = Arc::new(move |_req| {
+        c.fetch_add(1, Ordering::SeqCst);
+        result.clone()
+    });
+    (runner, calls)
+}
+
 fn harness_with(
     root: &Path,
     theme: egui::Theme,
     opened: Option<Opened>,
+) -> Harness<'static, ScriptureApp> {
+    harness_full(root, theme, opened, canned_sets(Err(RunError::NotFound)).0)
+}
+
+fn harness_with_sets(root: &Path, sets: SetsRunner) -> Harness<'static, ScriptureApp> {
+    harness_full(root, egui::Theme::Light, None, sets)
+}
+
+fn harness_full(
+    root: &Path,
+    theme: egui::Theme,
+    opened: Option<Opened>,
+    sets: SetsRunner,
 ) -> Harness<'static, ScriptureApp> {
     let opener = opened.map(|log| {
         let f: scripture_desktop::Opener =
@@ -161,6 +189,7 @@ fn harness_with(
     let opts = StartOptions {
         path: Some(root.to_path_buf()),
         opener,
+        sets_runner: Some(sets),
         ..Default::default()
     };
     let mut h = Harness::builder()
@@ -612,6 +641,262 @@ fn changes_view_diffs_against_git_history() {
     click(&mut h, Role::Button, "View entity");
     assert_eq!(h.state().state().mode, Mode::Docs);
     assert_eq!(current(&h).0, "billing/invoice");
+}
+
+/// `scripture sets --format json` output for the fixture: billing's set has an open PR,
+/// core's is waiting to be implemented; root and core/entity are in no set.
+const SETS_JSON: &str = r#"[
+  {
+    "set": "3f2a1b9c0d1e",
+    "branch": "scripture/sync/3f2a1b9c0d1e",
+    "documents": ["billing", "billing/invoice", "legacy/exporter"],
+    "updates": [
+      {"sha": "3f2a1b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a", "subject": "Describe billing and invoices in far more detail than fits"},
+      {"sha": "77aa88bb99cc00dd11ee22ff33aa44bb55cc66dd", "subject": "Invoice methods"}
+    ],
+    "pr": {"number": 42, "url": "https://github.com/acme/acme/pull/42", "merge_state": "clean"},
+    "status": "open: ready to merge",
+    "added_in_a_later_cli": true
+  },
+  {
+    "set": "9c0d1e2f3a4b",
+    "branch": "scripture/sync/9c0d1e2f3a4b",
+    "documents": ["core"],
+    "updates": [{"sha": "9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d", "subject": "Add the core module"}],
+    "pr": null,
+    "status": "pending: waiting to be implemented"
+  }
+]"#;
+
+fn sets_ok(json: &str) -> Result<RunOutput, RunError> {
+    Ok(RunOutput {
+        success: true,
+        stdout: json.as_bytes().to_vec(),
+        stderr: vec![],
+    })
+}
+
+/// A row of the Changes list: its title and change marker (`A` for added).
+fn change_row<'h>(h: &'h Harness<'_, ScriptureApp>, title: &str) -> egui_kittest::Node<'h> {
+    let label = format!("{title} A");
+    h.get_all_by(move |n| n.role() == Role::Button && n.label().as_deref() == Some(&label))
+        .next()
+        .unwrap_or_else(|| panic!("no `{title}` row in the Changes list"))
+}
+
+fn change_row_top(h: &Harness<'_, ScriptureApp>, title: &str) -> f32 {
+    change_row(h, title).rect().top()
+}
+
+fn label_top(h: &Harness<'_, ScriptureApp>, text: &str) -> f32 {
+    h.query_all_by_label_contains(text)
+        .next()
+        .unwrap_or_else(|| panic!("no label containing `{text}`"))
+        .rect()
+        .top()
+}
+
+#[test]
+fn changes_view_groups_pending_changes_by_change_set() {
+    let fx = fixture();
+    if !git(&fx.root, &["init", "-q", "-b", "main"]) {
+        eprintln!("git is unavailable; skipping");
+        return;
+    }
+    // The command blocks until released, like a slow fetch: the UI keeps working.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate_rx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let runner: SetsRunner = Arc::new(move |req| {
+        assert!(req.spec_root.ends_with("acme"), "{req:?}");
+        let _ = gate.lock().unwrap().recv();
+        c.fetch_add(1, Ordering::SeqCst);
+        sets_ok(SETS_JSON)
+    });
+    let mut h = harness_with_sets(&fx.root, runner);
+    h.get_by_label("Changes (5)").click();
+    h.run();
+    assert_eq!(h.state().sets_status(), &SetsStatus::Checking);
+    assert!(has_label_containing(&h, "Checking merge status…"));
+    assert!(
+        has_label_containing(&h, "Added (5)"),
+        "the flat list meanwhile"
+    );
+
+    gate_tx.send(()).unwrap();
+    wait_until(&mut h, "the merge status", |a| {
+        matches!(a.sets_status(), SetsStatus::Ready(_))
+    });
+    // Set headers: short key, PR link, status line, spec updates (short sha + subject).
+    assert_eq!(
+        h.query_all_by_label("3f2a1b9").count(),
+        2,
+        "short set key, and the short sha of its first update"
+    );
+    assert!(has_label_containing(&h, "open: ready to merge"));
+    assert!(h.query_by_label("77aa88b").is_some(), "short update sha");
+    assert!(has_label_containing(&h, "Invoice methods"));
+    assert!(
+        has_label_containing(&h, "Describe billing and invoices in far more d…")
+            && !has_label_containing(&h, "than fits"),
+        "long subjects are truncated"
+    );
+    assert!(
+        has_label_containing(&h, "legacy/exporter"),
+        "set docs not pending here"
+    );
+    assert!(has_label_containing(
+        &h,
+        "pending: waiting to be implemented"
+    ));
+    assert!(has_label_containing(&h, &format!("{UNGROUPED_TITLE} (2)")));
+    assert!(!has_label_containing(&h, "Added (5)"), "no flat list");
+    assert!(!has_label_containing(&h, "Merge status unavailable"));
+
+    // Each pending change sits under its set; the rest under the ungrouped heading.
+    let set_a = label_top(&h, "open: ready to merge");
+    let set_b = label_top(&h, "pending: waiting to be implemented");
+    let ungrouped = label_top(&h, UNGROUPED_TITLE);
+    let billing = change_row_top(&h, "Billing");
+    let invoice = change_row_top(&h, "Invoice");
+    let core = change_row_top(&h, "Core");
+    let acme = change_row_top(&h, "Acme");
+    let entity = change_row_top(&h, "Entity");
+    assert!(
+        set_a < billing && billing < invoice && invoice < set_b,
+        "set A"
+    );
+    assert!(set_b < core && core < ungrouped, "set B");
+    assert!(ungrouped < acme && ungrouped < entity, "ungrouped");
+    // The first grouped row is shown in the detail by default.
+    assert!(has_label_containing(&h, "billing/README.md"));
+    first(&h, Role::Button, "View entity");
+
+    // Selecting a grouped row works as before.
+    change_row(&h, "Entity").click();
+    h.run();
+    assert_eq!(
+        h.state()
+            .state()
+            .selected_change
+            .as_ref()
+            .map(|i| i.as_str()),
+        Some("core/entity")
+    );
+
+    // The PR number is an external link: egui asks the platform to open the browser.
+    link(&h, "#42").click();
+    h.step();
+    let opened_pr = h.output().platform_output.commands.iter().any(|c| {
+        matches!(c, egui::OutputCommand::OpenUrl(u) if u.url == "https://github.com/acme/acme/pull/42")
+    });
+    assert!(opened_pr, "the PR link opens in the browser");
+    h.run();
+
+    // Reactive repaint: once the result is shown, nothing repaints on its own.
+    let frames = h.state().frames();
+    h.run();
+    assert!(h.state().frames() - frames <= 2, "no continuous repaint");
+
+    // An explicit reload runs the command once more; its rebuild does not add a run.
+    assert_eq!(h.state().sets_runs(), 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::R);
+    h.run();
+    assert_eq!(h.state().sets_runs(), 2);
+    gate_tx.send(()).unwrap();
+    wait_until(&mut h, "the second result", |_| {
+        calls.load(Ordering::SeqCst) == 2
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    h.run();
+    assert_eq!(h.state().sets_runs(), 2);
+    assert!(matches!(h.state().sets_status(), SetsStatus::Ready(_)));
+}
+
+#[test]
+fn changes_view_falls_back_to_the_flat_list_when_merge_status_is_unavailable() {
+    let fx = fixture();
+    if !git(&fx.root, &["init", "-q", "-b", "main"]) {
+        eprintln!("git is unavailable; skipping");
+        return;
+    }
+    let no_token = "error: no GitHub token: set SCRIPTURE_GITHUB_TOKEN (or GITHUB_TOKEN / \
+                    GH_TOKEN), or log in with `gh auth login`\n";
+    let (runner, calls) = canned_sets(Ok(RunOutput {
+        success: false,
+        stdout: vec![],
+        stderr: no_token.as_bytes().to_vec(),
+    }));
+    let mut h = harness_with_sets(&fx.root, runner);
+    wait_until(&mut h, "the failed check", |a| {
+        matches!(a.sets_status(), SetsStatus::Unavailable(_))
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    h.get_by_label("Changes (5)").click();
+    h.run();
+    assert!(has_label_containing(
+        &h,
+        "Merge status unavailable: not signed in to GitHub (run `scripture sets` in a terminal to see why)"
+    ));
+    assert_eq!(
+        h.query_all_by_label_contains("Merge status unavailable")
+            .count(),
+        1,
+        "one line"
+    );
+    assert!(has_label_containing(&h, "Added (5)"), "today's flat list");
+    assert!(!has_label_containing(&h, UNGROUPED_TITLE));
+    assert!(
+        h.query_all_by_role(Role::Window).next().is_none()
+            && h.query_all_by_role(Role::Dialog).next().is_none(),
+        "never a modal"
+    );
+    // The detail still shows the first change.
+    assert!(has_label_containing(&h, "README.md"));
+
+    // Not found and bad JSON fall back the same way.
+    for (result, line) in [
+        (
+            Err(RunError::NotFound),
+            "Merge status unavailable: scripture not found",
+        ),
+        (
+            sets_ok("No change sets"),
+            "Merge status unavailable: unexpected output",
+        ),
+    ] {
+        let (runner, _) = canned_sets(result);
+        let mut h = harness_with_sets(&fx.root, runner);
+        wait_until(&mut h, "the failed check", |a| {
+            matches!(a.sets_status(), SetsStatus::Unavailable(_))
+        });
+        h.get_by_label("Changes (5)").click();
+        h.run();
+        assert!(has_label_containing(&h, line), "{line}");
+        assert!(has_label_containing(&h, "Added (5)"));
+    }
+}
+
+#[test]
+fn merge_status_is_not_checked_without_git() {
+    let fx = fixture();
+    let (runner, calls) = canned_sets(sets_ok(SETS_JSON));
+    let mut h = harness_with_sets(&fx.root, runner);
+    assert_eq!(
+        h.state().sets_status(),
+        &SetsStatus::Unavailable(Unavailable::NoGit)
+    );
+    h.get_by_label("Changes (5)").click();
+    h.run();
+    assert!(has_label_containing(
+        &h,
+        "Merge status unavailable: the workspace is not in a git repository"
+    ));
+    assert!(has_label_containing(&h, "Added (5)"));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::R);
+    h.run();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "never run without git");
 }
 
 fn pointer_click(h: &mut Harness<'_, ScriptureApp>, pos: egui::Pos2, times: usize) {

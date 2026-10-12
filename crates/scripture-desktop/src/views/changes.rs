@@ -1,4 +1,5 @@
-//! Pending changes against the lock (`scripture/desktop/changes-view.md`).
+//! Pending changes against the lock (`scripture/desktop/changes-view.md`), grouped by
+//! change set with each set's merge status when `scripture sets` is available.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,8 +10,16 @@ use scripture_core::status::{Change, ChangeKind, is_report_only};
 use scripture_core::{Digest, EntityId};
 
 use super::Action;
+use crate::sets::{self, ChangeSet, Grouping, SetGroup, SetsStatus};
 use crate::state::{BlobState, Mode, Snapshot};
 use crate::theme;
+
+/// The heading of the group for pending changes that no change set names.
+pub const UNGROUPED_TITLE: &str = "Not yet in a change set (uncommitted or unmerged edits)";
+/// Spec updates listed per set before "+n more".
+const MAX_UPDATES: usize = 5;
+/// Characters of an update's subject shown in the list.
+const SUBJECT_CHARS: usize = 44;
 
 type DiffKey = (Option<Digest>, Option<Digest>);
 
@@ -46,11 +55,13 @@ pub fn ordered(snap: &Snapshot) -> Vec<&Change> {
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     snap: &Snapshot,
     selected: Option<&EntityId>,
     blobs: &HashMap<Digest, BlobState>,
+    sets: &SetsStatus,
     st: &mut ChangesState,
     actions: &mut Vec<Action>,
     blob_requests: &mut Vec<Digest>,
@@ -68,30 +79,32 @@ pub fn show(
         empty_state(ui, snap);
         return;
     }
+    let grouping = match sets {
+        SetsStatus::Ready(list) => Some(sets::group(&changes, list)),
+        _ => None,
+    };
+    let first = grouping
+        .as_ref()
+        .and_then(Grouping::first)
+        .unwrap_or(changes[0]);
     let selected = selected
         .and_then(|s| changes.iter().find(|c| &c.id == s).copied())
-        .unwrap_or(changes[0]);
+        .unwrap_or(first);
     egui::Panel::left("changes-list")
         .resizable(true)
-        .default_size(300.0)
+        .default_size(320.0)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("changes-list-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let mut last_group = None;
-                    for c in &changes {
-                        let rank = group_rank(&c.kind);
-                        if last_group != Some(rank) {
-                            last_group = Some(rank);
-                            ui.add_space(8.0);
-                            let n = changes
-                                .iter()
-                                .filter(|x| group_rank(&x.kind) == rank)
-                                .count();
-                            super::section_label(ui, &format!("{} ({n})", group_title(&c.kind)));
+                    match (&grouping, sets) {
+                        (Some(g), _) => grouped_list(ui, snap, g, &selected.id, actions),
+                        (None, status) => {
+                            ui.add_space(6.0);
+                            status_line(ui, status);
+                            flat_list(ui, snap, &changes, &selected.id, actions);
                         }
-                        list_row(ui, snap, c, c.id == selected.id, actions);
                     }
                     ui.add_space(8.0);
                 });
@@ -99,6 +112,164 @@ pub fn show(
     egui::CentralPanel::default().show(ui, |ui| {
         detail(ui, snap, selected, blobs, st, actions, blob_requests)
     });
+}
+
+/// Today's list: grouped by kind, then by id.
+fn flat_list(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    changes: &[&Change],
+    selected: &EntityId,
+    actions: &mut Vec<Action>,
+) {
+    let mut last_group = None;
+    for c in changes {
+        let rank = group_rank(&c.kind);
+        if last_group != Some(rank) {
+            last_group = Some(rank);
+            ui.add_space(8.0);
+            let n = changes
+                .iter()
+                .filter(|x| group_rank(&x.kind) == rank)
+                .count();
+            super::section_label(ui, &format!("{} ({n})", group_title(&c.kind)));
+        }
+        list_row(ui, snap, c, &c.id == selected, actions);
+    }
+}
+
+/// The one muted line above the flat list while merge status is unknown.
+fn status_line(ui: &mut Ui, status: &SetsStatus) {
+    let text = match status {
+        // Static text: a spinner would repaint continuously.
+        SetsStatus::Checking => "Checking merge status…".to_string(),
+        SetsStatus::Unavailable(u) => u.message(),
+        SetsStatus::Ready(_) => return,
+    };
+    let resp = ui.label(RichText::new(text).small().weak());
+    if let SetsStatus::Unavailable(u) = status
+        && let Some(detail) = u.detail()
+    {
+        resp.on_hover_text(detail.to_string());
+    }
+}
+
+/// Pending changes under one header per change set, then the ones no set names.
+fn grouped_list(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    g: &Grouping<'_>,
+    selected: &EntityId,
+    actions: &mut Vec<Action>,
+) {
+    if g.sets.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("No change sets on the base branch yet.")
+                .small()
+                .weak(),
+        );
+    }
+    for set in &g.sets {
+        ui.add_space(8.0);
+        set_group(ui, snap, set, selected, actions);
+    }
+    if !g.ungrouped.is_empty() {
+        ui.add_space(10.0);
+        super::section_label(ui, &format!("{UNGROUPED_TITLE} ({})", g.ungrouped.len()));
+        for c in &g.ungrouped {
+            list_row(ui, snap, c, &c.id == selected, actions);
+        }
+    }
+}
+
+fn set_group(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    g: &SetGroup<'_>,
+    selected: &EntityId,
+    actions: &mut Vec<Action>,
+) {
+    let set = g.set;
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(set.short_key()).monospace().strong())
+                    .on_hover_text(format!("Change set {}\nBranch {}", set.set, set.branch));
+                if let Some(pr) = &set.pr {
+                    let label = format!("#{}", pr.number);
+                    match pr.web_url() {
+                        // An external link: egui asks the platform to open the browser.
+                        Some(url) => {
+                            ui.hyperlink_to(label, url);
+                        }
+                        None => {
+                            ui.label(label);
+                        }
+                    }
+                }
+                let n = set.documents.len();
+                ui.weak(RichText::new(format!("{n} doc{}", if n == 1 { "" } else { "s" })).small());
+            });
+            if !set.status.is_empty() {
+                ui.label(RichText::new(&set.status).color(status_color(ui, set, dark)));
+            }
+            for u in set.updates.iter().take(MAX_UPDATES) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(u.short_sha()).monospace().small().weak())
+                        .on_hover_text(&u.sha);
+                    ui.label(RichText::new(sets::truncate(&u.subject, SUBJECT_CHARS)).small())
+                        .on_hover_text(&u.subject);
+                });
+            }
+            if set.updates.len() > MAX_UPDATES {
+                ui.weak(
+                    RichText::new(format!(
+                        "+{} more spec updates",
+                        set.updates.len() - MAX_UPDATES
+                    ))
+                    .small(),
+                );
+            }
+            if !g.elsewhere.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Not pending in this checkout: {}",
+                        g.elsewhere.join(", ")
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            if !g.changes.is_empty() {
+                ui.add_space(4.0);
+                for c in &g.changes {
+                    list_row(ui, snap, c, &c.id == selected, actions);
+                }
+            }
+        });
+}
+
+/// Colours a set's status line (display only): ready in green, held or failing in amber.
+fn status_color(ui: &Ui, set: &ChangeSet, dark: bool) -> egui::Color32 {
+    let s = set.status.as_str();
+    if s.starts_with("open: ready") {
+        theme::added_color(dark)
+    } else if s.starts_with("held")
+        || s.contains("conflict")
+        || s.contains("failing")
+        || s.contains("failed")
+    {
+        theme::warning_color(dark)
+    } else {
+        ui.visuals().text_color()
+    }
 }
 
 fn empty_state(ui: &mut Ui, snap: &Snapshot) {
