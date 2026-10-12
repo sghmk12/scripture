@@ -49,7 +49,10 @@ Shell scripts under `crates/scripture-cli/tests/agents/`:
 - W5 regenerate on spec change.
 - Human commit → needs-attention.
 - `scripture:regenerate` → archive + regenerate.
-- GitHub "Update branch" merge commit counts as mechanical, not human.
+- GitHub "Update branch" merge commit counts as mechanical, not as someone else's commit.
+- Change sets: overlapping updates join an open set, unrelated ones get their own PR,
+  bridging updates combine sets; stacking keeps reviewers' commits; unstackable
+  branches are held.
 - Closed PR rejection memory.
 - Superseded close (marker `closed_by=scripture`), then revert-of-revert reopens.
 - Agent failure → failed PR, no retry, then `--retry`.
@@ -70,7 +73,7 @@ Shell scripts under `crates/scripture-cli/tests/agents/`:
 | I3 | apply (good, skipper, multi-change), property tests |
 | I4 | reconcile idempotency |
 | I5 | reconcile asserts the bare origin's base ref is unchanged; validator prefix check |
-| I6 | human-commit scenarios, archive scenario |
+| I6 | `spec_changes_stack_onto_the_open_pr_and_keep_reviewer_commits`, `a_branch_that_edits_the_spec_is_held_not_stacked`, archive scenario |
 | I7 | golden prompts identical on the Linux, macOS and Windows CI legs (CRLF + BOM + NFD fixtures) |
 | I8 | sidecar test |
 | I9 | `hold_always_has_a_pr_to_carry_it` (decision table, exhaustive), `pending_work_that_stays_untracked_fails_publish`, `a_group_that_died_mid_run_gets_failure_memory_not_a_rerun`, `a_squash_merged_branch_with_human_commits_does_not_block_the_group` |

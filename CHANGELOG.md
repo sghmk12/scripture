@@ -9,8 +9,8 @@ separately (see `scripture/spec-format.md` §9).
 
 ### Added
 
-- Implementation plan (revision 4, after four staff-review rounds, the last a sign-off
-  plus an implementation trust-boundary review) and Scripture's own spec in
+- Implementation plan (revision 5, after five staff-review rounds, the last two
+  implementation reviews) and Scripture's own spec in
   `scripture/`, including the normative contracts and invariants I1–I9.
 - `scripture-core`: workspace discovery and loading (git-based enumeration, NFC ids,
   symlink and case-collision checks), GitHub-flavoured Markdown parsing, link and ref
@@ -28,6 +28,12 @@ separately (see `scripture/spec-format.md` §9).
   job that re-derives decisions, validates carrier trees, and pushes publisher-authored
   commits with leases. GitHub forge, composite Action, and workflow templates (secure
   and evaluation modes).
+- Change sets and stacking: docs changed together are implemented and merged together
+  in one PR; later edits that overlap an open PR stack onto it (a fast-forward that
+  keeps reviewers' commits), unrelated edits get their own PR, and bridging edits
+  combine PRs. Scripture is agnostic to who reviews and merges; `scripture sets`
+  shows each set's documents, PR and merge status (`sync.group_by = "update"`, the new
+  default; `system` and `single` remain).
 - Liveness (I9): consumed bot branches, failure memory for groups that die mid-run,
   strict bot identity from `github.bot_login`, and a publish failure for groups left
   untracked longer than `github.stale_after_hours`.

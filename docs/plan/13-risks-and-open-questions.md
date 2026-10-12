@@ -12,9 +12,9 @@
 | R6 | **Claude Code CLI drift** (flags, stream schema). | M | M | Pinned tested version; minimum-version check; lenient parsing; golden transcripts updated per bump; `command` runner as an escape hatch |
 | R7 | **Native GUI fidelity** (HTML, Mermaid, CJK). | M | L | Documented limitations; system CJK fallback; spike gate before M5 |
 | R8 | **Spec drift via manual code edits.** | H | M | Cultural contract (behaviour changes start in the spec); `status --check` gate; M7 `scripture draft` |
-| R9 | **Regenerate-only bot branches lose reviewer context** on spec changes. | M | M | Comments link old and new runs; archive refs for human work; incremental updates in v0.2 ([ADR-0011](decisions/0011-regenerate-only-bot-branches.md)) |
+| R9 | **Stacked PRs grow large** when docs keep changing before a merge. (The earlier risk, regenerate-only branches losing reviewer context, is resolved by stacking: [ADR-0013](decisions/0013-change-sets-and-stacking.md).) | M | M | Each stack is its own commit with a comment; `sync.max_changes` defers oversized sets; `scripture sets` shows what a set covers; `scripture:regenerate` rebuilds a branch from the base |
 | R10 | **Security posture depends on users adopting the two-job workflow.** | M | H | Templates default to two jobs; evaluation mode warns loudly; the threat model is in the README |
-| R11 | **Large monorepos.** | M | M | Per-system groups; CODEOWNERS per folder; enumeration limited to the spec root; multiple roots in M7 |
+| R11 | **Large monorepos.** | M | M | Change sets keep unrelated work apart (or `group_by = "system"`); CODEOWNERS per folder; enumeration limited to the spec root; multiple roots in M7 |
 | R12 | **Claude Code sandbox unavailable on hosted runners.** | H | L | Not relied on. The two-job split is the boundary. The sandbox is opt-in |
 
 ## Open questions

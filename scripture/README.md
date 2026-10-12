@@ -13,7 +13,8 @@ implementation pull requests.
 ## Purpose
 
 Make the durable, reviewable artifact of software work the **specification**, not the
-prompt. Code becomes a derived artifact that agents produce and humans review. See the
+prompt. Code becomes a derived artifact that agents produce and your reviewers (people,
+agents or both) review; Scripture tracks each change set's merge status. See the
 [implementation plan](../docs/plan/README.md) for vision, workflows and rationale.
 
 ## Responsibilities

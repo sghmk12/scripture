@@ -21,7 +21,8 @@
 | **Pending change** | A difference between the spec and the lock: added, modified, removed or renamed |
 | **Cosmetic** | A change with no semantic effect (e.g. re-wrapping). It is locked without an agent run |
 | **Frozen** | A lock entry whose entity is a draft or has load errors. It is never treated as removed |
-| **Group** | A top-level system. Reconcile keeps one implementation PR per group |
+| **Change set** | Pending doc changes implemented and merged together in one PR: docs changed by the same spec update, plus later updates that overlap them |
+| **Stacking** | Implementing new changes on top of a change set's open PR instead of rebuilding it |
 | **Apply** | One local agent run that implements pending changes |
 | **Reconcile** | The CI loop that keeps implementation PRs in sync with the spec |
 | **Publish** | The CI phase that validates and pushes reconcile's results, holding the write token |

@@ -66,23 +66,30 @@ directory's `reverted/`.
 1. A spec-only PR runs `scripture-check`, which needs no secrets.
 2. A reviewer approves the **intent**, and the PR merges.
 3. The `scripture` workflow runs **implement** (agent, read-only credentials), then
-   **publish** (no agent, write token). The result is an implementation PR on
-   `scripture/sync/<group>`, labelled `scripture`. Its body links each entity change to
-   its spec at the base revision.
-4. A reviewer reviews the **code**. Merging it advances the lock on `main`, and the
-   next run is a no-op.
+   **publish** (no agent, write token). The result is one implementation PR per
+   **change set** (the docs changed together, sync model §8.1) on
+   `scripture/sync/<set>`, labelled `scripture`. Its body lists the set's spec updates
+   and links each entity change to its spec at the base revision.
+4. The **code** is reviewed and merged however the repository works: by people, by
+   review agents, or both. Scripture doesn't care who; `scripture sets` shows each
+   set's merge status. Merging advances the lock on `main`, and the next run is a no-op.
 
-## W5 — Spec amended while its implementation PR is open
+## W5 — Docs updated again before their implementation PR merges
 
-The next reconcile run sees that the group's desired state differs from the PR's
-marker. If no human has committed to the branch, it **regenerates** the branch from
-`main`, force-pushes with a lease, refreshes the body and comments "updated for
-<commits>". If a human *has* committed, Scripture labels the PR
-`scripture:needs-attention` and comments once. The human can:
+The next reconcile run sees that the set's desired state differs from the PR's marker
+and **stacks** the new changes onto the PR: it merges `main` into the branch, the agent
+implements only what the branch doesn't implement yet, and publish pushes a
+fast-forward and comments "stacked N new spec changes". The PR now covers the bigger
+set, merged in one go. Commits that reviewers (people or agents) pushed to the branch
+are kept. An update that touches docs of two open PRs combines them into the older one.
 
-- finish the work by hand (`scripture lock`); or
-- apply `scripture:regenerate` to hand the branch back. Their commits are archived to
-  `scripture/archive/…` first.
+Scripture holds the PR (`scripture:needs-attention`, one comment) only if it can't
+stack: the branch itself edits spec or protected files, or conflicts with `main`
+outside the lock. Then:
+
+- move spec edits to `main` (or resolve the conflict), and the next run stacks; or
+- apply `scripture:regenerate` to rebuild the branch from `main`. Commits Scripture
+  didn't make are archived to `scripture/archive/…` first.
 
 ## W6 — Drafts
 
@@ -129,11 +136,12 @@ W3 (`scripture apply` locally) to put spec and code in one PR.
 ## W12 — When something fails
 
 - **Agent failed.** The PR is labelled `scripture:failed` and titled `[agent failed]`,
-  with logs in the run artefact. It is not retried until the group's spec changes, or a
-  dispatch with `retry: <group>`.
+  with logs in the run artefact. It is not retried until the set's spec changes, or a
+  dispatch with `retry: <set>`. A failed stack leaves the PR's earlier work in place.
 - **Verification failed.** The PR is labelled `scripture:failed` and the lock is
-  updated. A human finishes the work on the branch.
-- **Rejected** (a PR closed unmerged by a human). Scripture doesn't reopen it for the
-  same spec state.
-- The **step summary** of each run shows a per-group table: action, PR, entities,
+  updated. A reviewer (person or agent) finishes the work on the branch; later spec
+  changes stack on top of their commits.
+- **Rejected** (a PR closed unmerged). Scripture doesn't reopen it for the same spec
+  state.
+- The **step summary** of each run shows a per-set table: action, PR, entities,
   verification, cost.

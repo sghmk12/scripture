@@ -64,12 +64,20 @@ Bump `sghmk12/scripture@vX.Y.Z` in the workflows together with `requires` in
 
 ## What happens
 
-- One PR per top-level system (`scripture/sync/<group>`), labelled `scripture`.
-- A spec change on `main` while the PR is open regenerates the branch, unless a human
-  has committed to it. Then the PR is labelled `scripture:needs-attention`. Add
-  `scripture:regenerate` to hand it back (your commits are archived to
-  `scripture/archive/...`).
+- Each **change set** gets one PR (`scripture/sync/<set>`), labelled `scripture`. Docs
+  changed by the same spec PR form a set.
+- A later spec change that touches any doc still pending in an open PR **stacks** onto
+  it: the agent implements just the new changes on top of the branch, and merging the
+  PR lands the whole set. Unrelated changes get their own PR. A change touching docs
+  from two open PRs combines them into the older one.
+- Review and merge however your repository works: people, review agents, or both.
+  Commits anyone pushes to the branch are kept and stacked on. Scripture only holds a
+  PR (`scripture:needs-attention`) when it can't stack: the branch edits spec or
+  protected files, or conflicts with `main` outside the lock. Add
+  `scripture:regenerate` to rebuild a branch from `main` (others' commits are archived
+  to `scripture/archive/...` first).
 - Failures get a `scripture:failed` PR and aren't retried until the spec changes.
-  Retry with *Run workflow → retry: `<group>`*.
+  Retry with *Run workflow → retry: `<set>`*.
 - Closing a PR unmerged means "not this": Scripture won't reopen it for the same spec.
-- Each run's step summary shows a per-group table.
+- `scripture sets` shows every set's documents, PR and merge status; each run's step
+  summary shows a per-set table.

@@ -19,7 +19,9 @@ scripture/                        ← the sidecar: plain Markdown, renders on Gi
 ```
 
 Edit `billing/invoice.md` → `scripture apply` (locally) or merge → CI opens
-`scripture: implement billing` with the code, tests and an updated lock.
+`scripture: implement billing/invoice` with the code, tests and an updated lock. Edit it
+again before that PR merges, and the change **stacks onto the same PR**, so the whole
+set lands in one merge.
 
 - **Object-oriented docs.** One file per system, module, class, interface or utility.
   Folders give containment. `extends`, `implements` and `uses` give inheritance,
@@ -28,6 +30,10 @@ Edit `billing/invoice.md` → `scripture apply` (locally) or merge → CI opens
   never touches build files or manifests. Delete `scripture/` and it's gone.
 - **Deterministic sync.** A committed lock records which spec content the code
   implements. Re-running is always safe.
+- **Change sets, not tickets.** Docs changed together are implemented together, in one
+  PR. Follow-up edits stack onto it; unrelated edits get their own. `scripture sets`
+  shows each set's merge status. Who reviews and merges (people, agents or both) is up
+  to your repository.
 - **Hardened agent runs.** The spec is read-only to agents (mechanically enforced). In CI
   the agent runs in a job without write credentials, and a separate publish job
   re-verifies everything.
@@ -67,7 +73,7 @@ Read [Getting started](docs/guide/getting-started.md), then
 - `scripture.yml`, after spec changes land on `main`, runs **implement** (the agent, with
   read-only credentials) and then **publish** (a GitHub App token, no agent). Publish
   re-derives every decision and validates the agent's output before opening or updating
-  one PR per top-level system.
+  one PR per change set (stacking follow-up edits onto it).
 
 For a quick trial, `scripture init --github --mode eval` writes a single-job workflow
 instead. See [CI setup](docs/guide/ci-setup.md). Read the
@@ -83,6 +89,7 @@ valuable secrets.
 | `check` | Validate (`--format text\|json\|github`, `--strict`) |
 | `ls`, `show <id>`, `graph` | Inspect entities and relationships (`graph --format mermaid\|dot\|json`) |
 | `status`, `diff` | Pending changes vs. the lock, with semantic diffs |
+| `sets` | Change sets: their documents, implementation PR and merge status |
 | `lock <id>… \| --all` | Record entities as implemented |
 | `plan` | Print the exact agent prompt |
 | `apply [--commit\|--pr]` | Implement pending changes with an agent |

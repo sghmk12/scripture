@@ -14,7 +14,8 @@
 | `S023 shadowed-ref` | A bare name resolved to a nearer entity than you may expect | Write the absolute id |
 | `S026 digest-mismatch` | A spec file's git blob differs from its LF-normalised content | `git add --renormalize scripture/` |
 | `reconcile needs full history` | Shallow clone in CI | `actions/checkout` with `fetch-depth: 0` |
-| PR labelled `scripture:needs-attention` | Spec moved on but a human committed to the bot branch, or the PR covers entities that now have errors | Finish by hand + `scripture lock`, or add `scripture:regenerate` |
+| PR labelled `scripture:needs-attention` | New spec changes couldn't be stacked (the branch edits spec or protected files, or conflicts with the base outside the lock), or the PR covers entities that now have errors | Move spec edits to `main` or resolve the conflict, or add `scripture:regenerate` to rebuild from the base |
+| A PR was closed with "Combined into #n" | A spec update touched docs from two change sets | Nothing: #n now implements both |
 | PR labelled `scripture:failed` | The agent or verification failed, or publish rejected the output | Read the PR body and run artefacts; fix and dispatch with `retry` |
 
 Run artefacts (prompts, transcripts, `summary.json`, `verify.log`) are in

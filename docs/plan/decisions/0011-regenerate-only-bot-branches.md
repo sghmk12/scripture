@@ -1,6 +1,6 @@
 # ADR-0011: v0.1 regenerates bot branches instead of updating them
 
-**Status:** Accepted · 2026-10-08
+**Status:** Superseded by [ADR-0013](0013-change-sets-and-stacking.md) · 2026-10-08
 
 ## Context
 

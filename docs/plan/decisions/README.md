@@ -16,5 +16,6 @@ the old one.
 | [0008](0008-config-and-lock-formats.md) | TOML for config and lock; YAML only for frontmatter | Accepted |
 | [0009](0009-trigger-after-merge-with-opt-in-pr-mode.md) | Agents run after merge; PR mode deferred to v0.2 | Accepted |
 | [0010](0010-two-phase-reconcile.md) | Two-phase reconcile; publish re-derives everything | Accepted (amends 0007) |
-| [0011](0011-regenerate-only-bot-branches.md) | v0.1 regenerates bot branches instead of updating them | Accepted |
+| [0011](0011-regenerate-only-bot-branches.md) | v0.1 regenerates bot branches instead of updating them | Superseded by 0013 |
 | [0012](0012-normative-contracts-in-the-spec.md) | Normative contracts live in the spec graph | Accepted |
+| [0013](0013-change-sets-and-stacking.md) | Change sets that stack onto open PRs; reviewer-agnostic reconcile | Accepted (supersedes 0011) |

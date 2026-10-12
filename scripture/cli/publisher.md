@@ -1,7 +1,7 @@
 ---
 kind: class
 implements: [sync-model]
-uses: [core/git, core/lockfile, core/status, cli/forge, cli/sanitizer, cli/decision]
+uses: [core/git, core/lockfile, core/status, cli/forge, cli/sanitizer, cli/decision, cli/change-sets]
 code: [crates/scripture-cli/src/reconcile/publish.rs, crates/scripture-cli/src/reconcile/plan_file.rs]
 ---
 
@@ -14,32 +14,47 @@ from its own observations and treats the implement phase's output as untrusted
 
 ## Responsibilities
 
-- Load `plan.json` (strict schema, size-capped) and import `bundle.git`:
+- Load `plan.json` leniently (size-capped; malformed entries dropped) and import
+  `bundle.git` after fetching its prerequisites:
   - `transfer.fsckObjects=true`;
   - only `refs/scripture/carrier/*` refs are accepted;
   - the size is capped.
-- Observe the base branch, the `sync/*` branches and PR state itself. Re-run the
-  [decision](./decision.md) for each group.
-- For `Regenerate` decisions:
-  - require a plan entry whose `base_sha` is an ancestor of the observed base, with an
-    unchanged desired state;
-  - validate the carrier tree (sync model §8.6);
+- Observe the base branch, the `sync/*` branches and PR state itself, compute the
+  [change sets](./change-sets.md) itself, and re-run the [decision](./decision.md) for
+  each set.
+- For `Stack` and `Regenerate` decisions:
+  - require a plan entry whose `base_sha` is on the observed base's first-parent
+    chain, with an unchanged desired state, and whose `stacked_on` is the tip it
+    observed (for a stack) or absent (for a regeneration);
+  - validate the carrier tree against the base, and for a stack against `M`, which it
+    computes itself with the same function implement uses: sizes, `no_changes` and
+    the lock predicate relative to `M`, and no revert of others' changes on the branch
+    (sync model §8.6). A failed stack is never validated or used: failure memory keeps
+    the tip's tree;
   - build the commit itself with `git commit-tree` (canonical message, marker and bot
-    identity);
-  - push with a lease on the tip it observed, archiving human commits first when the
-    regeneration is forced.
-- Execute every other decision (open, refresh, close, label, comment, delete) from its
-  own templates. Report text appears only inside sanitised fences.
-- Scan every outgoing body, and the pushed diff, for the values of the credentials it
-  holds.
+    identity): on the base for a regeneration; on the observed tip, merging the base,
+    for a stack;
+  - push with a lease on the tip it observed (a fast-forward for a stack), archiving
+    others' commits first when a regeneration rewrites them.
+- For `MergeBase`, commit `M` on top of the tip and push it (lock-only conflicts, no
+  agent). Close absorbed sets only after their survivor implements them this run.
+- Execute every other decision (open, refresh, close, absorb, label, comment, delete)
+  from its own templates. PR bodies list the set's spec updates; report text appears
+  only inside sanitised fences.
+- Scan every outgoing title, body and comment, and every blob it pushes, for the
+  values of the credentials it holds.
 
 ## Interface
 
 ```rust
-pub struct PlanFile { pub schema: String, pub groups: Vec<PlanGroup> }
-pub struct PlanGroup { pub group: String, pub base_sha: String, pub carrier: String, pub report: RunReport }
-pub fn validate_carrier(git: &Git, ws_at_base: &Workspace, lock_at_base: &Lockfile, changes: &[Change], base_sha: &str, carrier: &str, cfg: &Config) -> Result<(), ValidationError>;
-pub fn publish(git: &Git, forge: &dyn Forge, plan: &PlanFile, opts: &PublishOptions) -> PublishReport;
+pub struct PlanFile { pub schema: String, pub base_sha: Option<String>, pub started: Vec<Started>,
+                      pub deferred: Vec<Deferred>, pub groups: Vec<PlanGroup> }
+pub struct PlanGroup { pub group: String, pub base_sha: String, pub carrier: String,
+                       pub stacked_on: Option<String>, pub report: serde_json::Value }
+pub fn validate_carrier(git: &Git, base_at: &BaseState, cfg: &Config, set: &str, carrier_tree: &str,
+                        outcome: Outcome, stacked_on: Option<&str>) -> Result<(), String>;
+pub fn publish(ctx: &Ctx, git: &Git, forge: &dyn Forge, input: &Input, remote: &str, base: &str,
+               retry: &BTreeSet<String>, dry_run: bool) -> anyhow::Result<u8>;
 ```
 
 ## Acceptance criteria

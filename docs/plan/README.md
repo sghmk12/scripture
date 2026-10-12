@@ -1,6 +1,6 @@
 # Scripture — Implementation Plan
 
-> **Status:** Revision 4, accepted for v0.1 after four staff-review rounds ([1](reviews/round-1.md), [2](reviews/round-2.md), [3](reviews/round-3.md), [4: sign-off and code review](reviews/round-4.md)) · **Owner:** [@sghmk12](https://github.com/sghmk12)
+> **Status:** Revision 5, accepted for v0.1 after five staff-review rounds ([1](reviews/round-1.md), [2](reviews/round-2.md), [3](reviews/round-3.md), [4: sign-off and code review](reviews/round-4.md), [5: change sets and stacking](reviews/round-5.md)) · **Owner:** [@sghmk12](https://github.com/sghmk12)
 
 Scripture inverts how engineers work with coding agents. Today an engineer prompts an
 agent, the agent writes a feature, and documentation is produced after the fact (if at
@@ -27,7 +27,7 @@ Read this plan top to bottom once, then use it as a reference.
 | 12 | [Milestones](12-milestones.md) | Phased delivery with exit criteria |
 | 13 | [Risks & open questions](13-risks-and-open-questions.md) | What could go wrong; what is undecided |
 | —  | [Decision records](decisions/README.md) | ADRs for the load-bearing choices |
-| —  | Reviews: [round 1](reviews/round-1.md) · [round 2](reviews/round-2.md) · [round 3](reviews/round-3.md) · [round 4](reviews/round-4.md) | Staff review findings and how each was resolved |
+| —  | Reviews: [round 1](reviews/round-1.md) · [round 2](reviews/round-2.md) · [round 3](reviews/round-3.md) · [round 4](reviews/round-4.md) · [round 5](reviews/round-5.md) | Staff review findings and how each was resolved |
 
 ## Contracts and component designs live in the spec
 

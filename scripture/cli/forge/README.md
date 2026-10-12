@@ -10,21 +10,24 @@ The seam between Scripture and a code-hosting platform.
 ## Contract
 
 ```rust
-pub struct PullRequest { pub number: u64, pub url: String, pub head: String, pub base: String, pub title: String, pub body: String, pub open: bool, pub merged: bool, pub closed_at: Option<String>, pub labels: Vec<String> }
-pub struct NewPullRequest { pub title: String, pub head: String, pub base: String, pub body: String }
 pub trait Forge {
-    fn repo_slug(&self) -> String;
     fn default_branch(&self) -> Result<String>;
     fn find_open_pr(&self, head: &str) -> Result<Option<PullRequest>>;
-    fn find_last_closed_pr(&self, head: &str) -> Result<Option<PullRequest>>;   // by closed_at
+    fn closed_prs(&self, head: &str) -> Result<Vec<PullRequest>>;   // most recently closed first; merged flag + head SHA
     fn create_pr(&self, pr: &NewPullRequest) -> Result<PullRequest>;
     fn update_pr(&self, number: u64, title: Option<&str>, body: Option<&str>, close: bool) -> Result<()>;
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()>;
     fn remove_label(&self, number: u64, label: &str) -> Result<()>;
     fn comment(&self, number: u64, body: &str) -> Result<()>;
     fn list_comments(&self, number: u64) -> Result<Vec<String>>;
+    fn request_reviewers(&self, number: u64, users: &[String]) -> Result<()>;
+    fn user_id(&self, login: &str) -> Result<Option<u64>>;
+    fn merge_state(&self, number: u64) -> Result<Option<String>>;   // e.g. clean, blocked, dirty, unstable, behind, draft
     fn file_url(&self, rev: &str, path: &str) -> String;
+    fn git_auth_env(&self) -> Vec<(String, String)>;
+    fn secrets(&self) -> Vec<String>;
 }
+pub struct Scanning<'a>;   // wraps a forge; refuses titles, bodies and comments carrying a credential
 pub fn forge_from_env(git: &Git) -> Result<Box<dyn Forge>>;
 ```
 

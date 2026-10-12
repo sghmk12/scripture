@@ -24,7 +24,9 @@ Engineers maintain a **graph of specifications** beside the code: one Markdown f
 ordinary Markdown links and a few typed relationships (`extends`, `implements`, `uses`).
 Folders express containment. A change to this graph is a precise, versioned, reviewable
 statement of intent. Scripture turns each committed change into a pull request against
-the code, written by an agent and reviewed by a human.
+the code, written by an agent and reviewed however the team works (by people, by
+review agents, or both). Changes made together merge together, and follow-up edits
+stack onto the open PR.
 
 Why object-oriented? Because it gives both humans and agents **bounded context**:
 
@@ -42,8 +44,10 @@ Why object-oriented? Because it gives both humans and agents **bounded context**
    the `scripture/` directory and the binary, and nothing else changes.
 2. **Plain files, no lock-in.** Specs are GitHub-flavoured Markdown with YAML
    frontmatter. They render on GitHub, in any editor, and in the Scripture desktop app.
-3. **Humans own intent; agents own toil.** Agents never edit the spec. Humans review
-   at both ends: the spec PR (intent) and the implementation PR (code).
+3. **The spec owns intent; reviewers own the merge.** Agents never edit the spec.
+   Whoever the repository trusts (people, review agents, or both) reviews the spec PR
+   (intent) and the implementation PR (code). Scripture doesn't assume who; it shows
+   each change set's merge status.
 4. **Deterministic core, pluggable agents.** Everything except the agent's edits is
    deterministic, testable, and fast. The agent is a replaceable subprocess.
 5. **Level-triggered, idempotent sync.** Scripture compares desired state (spec) to

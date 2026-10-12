@@ -27,18 +27,22 @@ Everything else follows from this:
 
 ## Why v0.1 regenerates bot branches instead of updating them
 
-The first draft updated open implementation PRs incrementally: merge the base in,
-compute what the branch still lacked, and run the agent on the delta. The round-1
-review found three blockers in that machinery: lock entries outside the group read as
-removals, deltas were computed before the merge, and two lock-merge algorithms
-diverged. Each fix added more state.
+The first draft updated open implementation PRs incrementally, and the round-1 review
+found three blockers in it: lock entries outside the group read as removals, deltas
+were computed before the merge, and two lock-merge algorithms diverged. v0.1 first
+answered that by regenerating a branch from the base on every spec change
+([ADR-0011](decisions/0011-regenerate-only-bot-branches.md)), which cost agent time,
+review history and anyone's commits on the branch.
 
-v0.1 therefore **regenerates** a group's branch from the base whenever the group's
-desired state changes, unless a human has committed to it
-([ADR-0011](decisions/0011-regenerate-only-bot-branches.md)). This costs some agent
-time and loses incremental review history on bot branches. In exchange, a bot branch
-is always `base + one transaction`, which can be validated mechanically. Incremental
-updates can return in v0.2, built on the same validator.
+The current design **stacks** instead ([ADR-0013](decisions/0013-change-sets-and-stacking.md)),
+and avoids each blocker by construction. Pending work is split into **change sets**:
+docs changed by the same spec update belong together, and later updates that overlap
+an open set join it. A stack merges the base into the PR branch first, computes the
+delta against the branch's own lock filtered to the set's ids, and uses a single lock
+rule for the merge. Publish never merges: it validates the resulting tree against the
+base exactly as it would a regeneration, and records the merge only as commit
+parents. Scripture also stops caring who reviews: commits others push are kept and
+stacked on, and `scripture sets` reports each set's merge status.
 
 ## Why reconcile runs in two phases
 

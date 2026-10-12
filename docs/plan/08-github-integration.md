@@ -41,7 +41,7 @@ on:
   push: { branches: [main] }
   workflow_dispatch:
     inputs:
-      retry: { description: "Groups to retry (space-separated)", default: "" }
+      retry: { description: "Change sets to retry (space-separated)", default: "" }
   schedule: [{ cron: "17 6 * * *" }]     # safety net; reconcile is idempotent
 permissions: {}
 concurrency: { group: scripture-reconcile, cancel-in-progress: false }
@@ -110,7 +110,7 @@ The composite `action.yml` at the repository root has these inputs:
 | `github-token` | `${{ github.token }}` | Exposed only to the scripture step, as `SCRIPTURE_GITHUB_TOKEN` |
 | `anthropic-api-key` | `""` | Exposed only to the scripture step |
 | `claude-version` | the tested pin (`2.1.295`) | Installed **before** any secret is in the environment, with `npm install -g --ignore-scripts` |
-| `retry` | `""` | Group keys to retry despite rejection or failure memory |
+| `retry` | `""` | Change-set keys to retry despite rejection or failure memory |
 | `upload-transcripts` | `false` | Uploads transcripts in addition to summaries and logs |
 | `working-directory` | `.` | |
 
@@ -147,22 +147,26 @@ never for `check` or `publish`.
 
 ## 5. Pull requests
 
-- **Branches:** `scripture/sync/<group>` for reconcile, and `scripture/apply/<slug>` for
-  local `apply --pr`. Archives go to `scripture/archive/<group>/<sha7>`.
+- **Branches:** `scripture/sync/<set>` for reconcile (one per change set; the key is
+  the short SHA of the set's first spec update), and `scripture/apply/<slug>` for local
+  `apply --pr`. Archives go to `scripture/archive/<set>/<sha7>`. New changes for an
+  open set are stacked onto its branch as fast-forwards.
 - **Labels:**
   - `scripture` on every Scripture PR;
   - `scripture:removal` when the PR removes entities;
   - `scripture:failed` when the agent or verification failed;
-  - `scripture:needs-attention` when human input is required;
-  - `scripture:regenerate`, applied by a human to hand the branch back.
+  - `scripture:needs-attention` when new changes can't be stacked, or the PR covers
+    entities that now have errors;
+  - `scripture:regenerate`, applied by a reviewer to rebuild the branch from the base.
 
   Missing labels are created.
-- **Title:** `scripture: implement <group> (<n> change(s))`, prefixed with
+- **Title:** `scripture: implement <first entity> (+<n> more)`, prefixed with
   `[verification failed]` or `[agent failed]` when relevant. Drafts are not used,
   because private repositories on free plans can't create them and the REST API can't
   un-draft.
-- **Body:** written when the PR is created or regenerated. Refresh runs leave it alone
-  (I4). It contains:
+- **Body:** written when the PR is created, stacked onto or regenerated. Refresh runs
+  leave it alone (I4). It contains:
+  - the set's spec updates (commit and the documents each changed);
   - the change table, with links to the spec files at the base revision;
   - the agent summary, fenced and sanitised;
   - verification results;
@@ -171,7 +175,10 @@ never for `check` or `publish`.
   - run details (runner, model, turns, cost);
   - the state marker, last.
 - **Comments** are deduplicated with hidden markers (`<!-- scripture:comment:<kind>:<digest> -->`).
-- The **step summary** gets a per-group table, and errors become workflow annotations.
+- **Absorbed sets** are closed with a comment pointing to the PR that now implements
+  their changes.
+- The **step summary** gets a per-set table, and errors become workflow annotations.
+  `scripture sets` reports the same status on demand, including each PR's merge state.
 
 ## 6. API usage
 

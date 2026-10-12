@@ -10,7 +10,7 @@ run behaves (`apply`), and how CI converges implementation PRs on the spec
 (`reconcile`). Rationale is in [docs/plan/05](../docs/plan/05-sync-model.md),
 [ADR-0003](../docs/plan/decisions/0003-lock-file-reconciliation.md),
 [ADR-0010](../docs/plan/decisions/0010-two-phase-reconcile.md) and
-[ADR-0011](../docs/plan/decisions/0011-regenerate-only-bot-branches.md). The key words
+[ADR-0013](../docs/plan/decisions/0013-change-sets-and-stacking.md). The key words
 MUST, SHOULD and MAY are used as in RFC 2119.
 
 ## Contract
@@ -37,9 +37,11 @@ MUST, SHOULD and MAY are used as in RFC 2119.
 - **Blocked.** A change is blocked if its entity has any error-level diagnostic from
   full validation (for example S004 broken-relation). `apply` and `reconcile` never
   send blocked changes to an agent.
-- **Group.** `group(change)` is computed from an id `i` and a path `p`. For removals,
-  `i` and `p` come from the lock entry; otherwise they are the new id and path.
-  - With `sync.group_by = "single"`, every change is in group `all`.
+- **Change set.** Pending changes are implemented and merged in change sets (§8.1).
+- **Group.** `group(change)`, a change's top-level system, keys change sets when
+  `sync.group_by = "system"`. It is computed from an id `i` and a path `p`. For
+  removals, `i` and `p` come from the lock entry; otherwise they are the new id and
+  path.
   - If `i` has two or more segments, the group is its first segment.
   - If `i` is `root`, the group is `root`.
   - If `i` is a single segment and `p` is a folder entity file (`*/README.md` or
@@ -53,15 +55,15 @@ MUST, SHOULD and MAY are used as in RFC 2119.
 
 | ID | Invariant |
 |----|-----------|
-| **I1** Spec immutability | In every commit Scripture creates, the spec subtree (excluding `scripture.lock`) equals the pre-run snapshot. In reconcile that snapshot is the base revision. In `apply` it is the author's working tree at preflight. |
+| **I1** Spec immutability | In every commit Scripture creates, the spec subtree (excluding `scripture.lock`) equals the pre-run snapshot. In reconcile that snapshot is the base revision, except for failure-memory and rejection commits on a stacked branch, which keep the branch's tree unchanged. In `apply` it is the author's working tree at preflight. |
 | **I2** Lock ownership | Only Scripture writes `scripture.lock`, and always in canonical form. |
 | **I3** Lock correctness | After a run implementing change set C at spec state S:<ul><li>every `e ∈ C` that wasn't reported `skipped` (outcome `implemented`, `partial`, or `verify_failed`) gets `L[e] = {digest(S[e]), path(S[e]), code hints}`. Removals instead leave `e ∉ L`, and renames also remove `from`;</li><li>skipped entities, and every entity of an `agent_failed` run, keep their previous entry;</li><li>cosmetic changes in the same group are auto-locked like implemented ones;</li><li>every other entry is unchanged.</li></ul> |
 | **I4** Idempotency | `reconcile` with an unchanged base branch and unchanged PR branches performs no writes. |
 | **I5** Base-branch safety | `reconcile`/`publish` push only `refs/heads/<branch_prefix>sync/*` and `<branch_prefix>archive/*`. They never push the base branch. `branch_prefix` MUST be non-empty. |
-| **I6** Human precedence | Scripture never force-pushes or deletes a branch that contains human commits. It archives them first (§8.4). |
+| **I6** Others' work | Scripture never discards commits it didn't make (a person's or another agent's): it stacks new work on top of them, and archives them before it rewrites or deletes their branch (§8.4). |
 | **I7** Determinism | Given the same S, L and config, `status`, `diff` and prompt rendering are byte-identical on every platform. |
 | **I8** Sidecar | Apart from agent edits during `apply`/`reconcile`, Scripture writes only under the spec root, its run directory (§7.2), and (opt-in, `init --github`) `.github/workflows/`. |
-| **I9** Liveness | After every `publish`, each group with a non-empty `D_g` is in exactly one *tracked* state: an open PR whose marker equals `D_g` (implemented, failed or rejected: failure memory), an open PR labelled `scripture:needs-attention` (held), or a reviewer-closed PR for exactly `D_g` (rejection memory). Any other group (deferred, skipped, failed this run) is *untracked*. A group untracked for `github.stale_after_hours` (default 24) since the newest base commit touching its pending specs makes `publish` emit an error annotation and exit non-zero. Hold is only ever decided when an open PR exists to carry it. |
+| **I9** Liveness | After every `publish`, each change set with a non-empty `D_s` is in exactly one *tracked* state: an open PR whose marker equals `D_s` (implemented, failed or rejected: failure memory), an open PR labelled `scripture:needs-attention` (held), or a reviewer-closed PR for exactly `D_s` (rejection memory). Any other set (deferred, skipped, failed this run) is *untracked*. A set untracked for `github.stale_after_hours` (default 24) since the newest base commit touching its pending specs makes `publish` emit an error annotation and exit non-zero. Hold is only ever decided when an open PR exists to carry it. |
 
 ### 3. Pending changes
 
@@ -132,8 +134,8 @@ fixed.
 actionable changes (default 25), unless `--allow-large` is given (exit 2). It suggests
 `scripture lock --all` only while the lock is empty (onboarding), since otherwise that
 would record unimplemented specs as implemented. `reconcile` applies the guard
-**after** deciding. It counts only the changes of groups it is about to regenerate, in
-order. A group that would exceed the limit is deferred, recorded in the plan with the
+**after** deciding. It counts only the changes of sets it is about to stack or
+regenerate, in order. A set that would exceed the limit is deferred, recorded in the plan with the
 reason, and reported. The workflow's `allow-large` dispatch input lifts the guard for
 one run. Every non-agent decision still executes, and the run doesn't fail; a deferral
 that persists is caught by I9.
@@ -259,47 +261,88 @@ and pipe draining is bounded (5 s).
 ### 8. Reconcile
 
 `reconcile` is **level-triggered**: it reads current state and acts on the difference.
-In v0.1, bot branches are **regenerated, never updated incrementally**
-([ADR-0011](../docs/plan/decisions/0011-regenerate-only-bot-branches.md)).
+It doesn't care who reviews or merges an implementation PR (people, agents or both):
+its job is to keep each **change set**'s PR current and to report its merge status.
+New spec changes that join an open set are **stacked** onto its branch
+([ADR-0013](../docs/plan/decisions/0013-change-sets-and-stacking.md)).
 
-#### 8.1 Groups, branches, markers
+#### 8.1 Change sets, branches, markers
 
-- Each group `g` owns one stable branch, `<branch_prefix>sync/<g'>`. `g'` is `g`
-  lowercased, with every character outside `[a-z0-9-]` replaced by `-` and leading or
-  trailing `-` trimmed. A 6-hex hash of `g` is appended when that changes `g`.
-- `P_g` is the set of all pending changes of group `g`, each carrying its flags
-  (actionable, cosmetic, report-only, blocked).
-- The **desired state** `D_g` maps each id of an *actionable, non-blocked* change in
-  `P_g` to its digest (40 hex), or to `null` for removals. With `sync.cosmetic =
-  "auto-lock"`, cosmetic changes aren't actionable. They never trigger regeneration on
-  their own, and ride along in the group's next commit.
+- A **spec update** is a first-parent commit on the base branch that changes files
+  under the spec root (typically a merged spec PR).
+- A pending change's **window** is the run of spec updates, newest first, that changed
+  its file (current or locked path, following renames backwards) since the spec last
+  matched the lock. The walk stops *before* an update that produced the locked content,
+  and *after* the update whose parent held it or that created the file. Contents are
+  compared by their normalised digest (§1). At most 2,000 updates are read.
+- **Change sets** (`sync.group_by = "update"`, the default) are the connected
+  components of pending changes under two links:
+  - two changes are linked when their windows share a spec update that changed both
+    for real (an update that only reformatted a doc doesn't link it);
+  - every id an **open set**'s marker covers (a `sync/*` branch with an open PR) is
+    linked to the others in that marker. Only the trailer of the newest Scripture
+    commit in `B..br` counts here, never the PR body, which anyone with write access
+    can edit;
+  - the pending ids of a **rejected set** (the last PR of a `sync/*` branch, closed
+    unmerged by a reviewer) are linked to each other.
+
+  A cosmetic change joins the set of the newest update in its window that changed
+  something real, and never links two sets.
+
+  So an update that touches any doc still pending in an open set joins that set, and an
+  update that touches none starts a new one. A set's **key** is the open set's key; if
+  a component contains several open sets, the one with the lowest PR number survives
+  and the others are **absorbed** (their PRs closed, §8.3). Without an open set, the
+  most recently rejected set in the component lends its key, so its rejection memory is
+  found again. Otherwise a new set's key is the first 12 hex digits of its oldest spec
+  update. `group_by = "system"` (one set per
+  top-level system, keyed by its id, §1 Group) and `"single"` (one set, `all`) are
+  also available.
+- Each set `s` owns one branch, `<branch_prefix>sync/<s'>`. `s'` is `s` lowercased,
+  with every character outside `[a-z0-9-]` replaced by `-` and leading or trailing `-`
+  trimmed. A 6-hex hash of `s` is appended when that changes `s`.
+- `P_s` is the set's pending changes at `B`, each carrying its flags (actionable,
+  cosmetic, report-only, blocked).
+- The **desired state** `D_s` maps each id of an *actionable, non-blocked* change in
+  `P_s` to its digest (40 hex), or to `null` for removals. With `sync.cosmetic =
+  "auto-lock"`, cosmetic changes aren't actionable. They never trigger work on their
+  own, and ride along in the set's next commit.
 - The **marker** has this schema:
-  `{"v":1,"group":g,"desired":D_g,"outcome":"implemented"|"verify_failed"|"agent_failed"|"no_changes"|"rejected","regenerations":n,"attempted_at":RFC3339,"closed_by":null|"scripture"}`.
-  The publisher computes every field itself, never from the report. Markers larger
-  than 16 KB are refused at render time (use `group_by = "system"`).
+  `{"v":1,"group":s,"desired":D_s,"outcome":"implemented"|"verify_failed"|"agent_failed"|"no_changes"|"rejected","regenerations":n,"attempted_at":RFC3339,"closed_by":null|"scripture"}`
+  (`group` holds the set key). The publisher computes every field itself, never from
+  the report. Markers larger than 16 KB are refused at render time.
   - It is recorded in two places: the `Scripture-State` trailer of the branch tip
     commit, and last in the PR body as `<!-- scripture:state … -->` (the fallback). The
     trailer is authoritative when the tip is a bot commit in `B..br` and its `group`
-    is `g`.
+    is `s`.
   - Readers MUST parse only the last marker, MUST enforce the schema, and MUST cap it
     at 16 KB.
-  - `regenerations` counts conflict regenerations for the same `D_g`, and resets when
-    `D_g` changes.
+  - `regenerations` counts conflict regenerations for the same `D_s`, and resets when
+    `D_s` changes.
 
-#### 8.2 Observations and human commits
+#### 8.2 Observations and others' commits
 
-`decide(g)` is a pure function of **observations** that any phase can gather for
+`decide(s)` is a pure function of **observations** that any phase can gather for
 itself:
 
-- the base tip `B` and `P_g` at `B`;
-- `br`, the tip of `branch(g)`, and the commits in `B..br` (parents, tree, author and
+- the base tip `B`, the change sets at `B` (§8.1), and `P_s`;
+- `br`, the tip of `branch(s)`, and the commits in `B..br` (parents, tree, author and
   committer);
-- the open PR for `branch(g)`: its number, labels and body marker;
-- the closed PRs for `branch(g)`, ordered by `closed_at`, each with its merged flag and
-  head SHA;
+- the open PR for `branch(s)`: its number, labels and body marker;
+- the closed PRs for `branch(s)`, ordered by `closed_at`, each with its merged flag
+  and head SHA;
+- whether `merge-check(B, br)` conflicts, and whether every conflict is in
+  `scripture.lock`;
+- whether new changes can be **stacked** on `br`: they can't when someone else's
+  commits on the branch change spec files, the lock or protected paths (for a merge
+  commit, what differs from the clean merge of its parents), or when merging `B` into
+  `br` conflicts outside `scripture.lock`;
+- whether an update absorbed this open set into another;
 - the `--retry` set.
 
-Markers whose `group` is not `g` are ignored wherever they are read.
+Markers whose `group` is not `s` are ignored wherever they are read. `M` (the marker
+the decision reads) is the trailer of the newest Scripture commit in `B..br`; the PR
+body's marker is used only when the branch has no Scripture commit.
 
 The **bot identity** is configuration, read from `scripture.toml` at `B` by both
 phases, so they always agree: with `github.bot_login` set (`<app-slug>[bot]`), it is
@@ -307,60 +350,73 @@ that login with email `<id>+<login>@users.noreply.github.com`, where `<id>` is r
 through the forge; failing to resolve it is exit 2, never a fallback. Otherwise it is
 `github.bot_name`/`github.bot_email`.
 
-A commit in `B..br` is **human** unless both its author and its committer equal the bot
-identity. A merge commit whose tree equals the clean merge of its parents
-(`git merge-tree --write-tree`) is **mechanical** and never counts as human. That
-covers GitHub's "Update branch" button. The label `scripture:regenerate` on the PR
-hands the branch back. Human commits are then archived (§8.4), the branch is
-regenerated, and the label is removed.
+A commit in `B..br` is **someone else's** (a person's or another agent's) unless both
+its author and its committer equal the bot identity. A merge commit whose tree equals
+the clean merge of its parents (`git merge-tree --write-tree`) is **mechanical** and
+never counts. Others' commits are never discarded: new changes are stacked on top of
+them. The label `scripture:regenerate` asks for the branch to be rebuilt from `B`
+instead: others' commits are then archived (§8.4), and the label is removed.
 
 #### 8.3 The decision
 
 ```
-let consumed = not PR and br == head SHA of a merged PR for branch(g)     # squash/rebase/merge
-let human    = br has human commits in B..br and not consumed
+let consumed = not PR and br == head SHA of a merged PR for branch(s)     # squash/rebase/merge
+let others   = br has others' commits in B..br and not consumed
 let ahead    = B..br non-empty and not consumed
-let force    = g ∈ --retry or PR has label scripture:regenerate
 let M        = trailer marker of br's tip if it is a bot commit, else PR body marker
 
+if PR and the set was absorbed into PR #n: Absorbed (archive others' commits, close
+   the PR with a pointer to #n, delete the branch)
 if PR and an id in M.desired has a change that is non-actionable for a *transient*
    reason (blocked by validation errors, load-frozen, or a held removal):
-    Hold: label needs-attention, comment once; no regenerate, no close
-if D_g is empty (nothing actionable):
-    if PR and not human: Close(PR, superseded; marker closed_by=scripture) + DeleteBranch
+    Hold: label needs-attention, comment once; no stack, no close
+if D_s is empty (nothing actionable):
+    if PR and not others: Close(PR, superseded; marker closed_by=scripture) + DeleteBranch
     elif PR: Hold (label needs-attention)
-    elif br and not human: DeleteBranch                       # leftovers, consumed branches
-    else: Nothing                                             # unmerged human work, no PR: left alone
-if PR and M.desired == D_g and not force:
-    if not human and merge-check(B, br) conflicts:
-        if M.regenerations < max_regenerations: Regenerate(conflict)
-        else: Hold (label needs-attention: "conflicts with base")
-    else: Refresh (labels/marker only, if they differ)                      # I4: usually no writes
-if PR and human and not force:  Hold ("spec moved on; branch has human commits")
-if not PR and last unmerged closed PR (not closed_by=scripture) has desired == D_g and g ∉ --retry:
-    Nothing                                                                   # rejected by humans
-if not PR and br and not human and ahead and M.desired == D_g: OpenPr(br)  # crash/403 recovery
-Regenerate(spec change | forced), archiving first if human                  # §8.4
+    elif br and not others: DeleteBranch                      # leftovers, consumed branches
+    else: Nothing                                             # others' unmerged work, no PR
+if PR:
+    if PR has label scripture:regenerate: Regenerate(forced), archiving first if others
+    if M.desired == D_s and s ∉ --retry:
+        if every conflict with B is in scripture.lock and stackable: MergeBase   # no agent
+        if not others and merge-check(B, br) conflicts:
+            if M.regenerations < max_regenerations: Regenerate(conflict)
+            else: Hold (label needs-attention: "conflicts with base")
+        else: Refresh (labels/marker only, if they differ)                  # I4: usually no writes
+    if stackable: Stack                                       # new changes join the open PR
+    elif not others: Regenerate(spec change)                  # nothing of anyone else's to keep
+    else: Hold ("can't stack new changes: <why>")
+if last unmerged closed PR (not closed_by=scripture) has desired == D_s and s ∉ --retry:
+    Nothing                                                   # rejected by a reviewer
+if br and not others and ahead and M.desired == D_s and s ∉ --retry: OpenPr(br)   # crash/403 recovery
+Regenerate(spec change | forced if s ∈ --retry), archiving first if others   # §8.4
 ```
 
 Hold is decided only with an open PR, which carries the label and the explanation.
-Without a PR, unmerged human commits are archived and the group regenerated, so a
-closed PR can't silently block its group forever (I9).
+Without a PR, others' unmerged commits are archived and the set regenerated, so a
+closed PR can't silently block its set forever (I9).
 
-Every **Regenerate** (spec change, forced, or conflict) counts against
-`max_groups_per_run`, the run budget and the deadline before it starts. If none of
-them allows it, the group is reported as deferred. Groups are processed in this order:
+**MergeBase** commits `M` (below) on top of `br`, `-p <br> -p B`, with the current
+marker, and pushes it as a fast-forward: sibling sets merging their locks can't leave
+a PR unmergeable, and no agent runs. **Absorbed** is executed only after the surviving
+set's PR implements the whole component in this run (a stack or regeneration whose
+outcome isn't `agent_failed`/`rejected`, or an up-to-date PR whose marker equals its
+desired state). Until then the absorbed PR stays open.
 
-1. groups with no PR and pending work;
+Every **Stack** and **Regenerate** counts against `max_groups_per_run`, the run
+budget and the deadline before it starts. If none of them allows it, the set is
+reported as deferred. Sets are processed in this order:
+
+1. sets with no PR and pending work;
 2. then by `attempted_at`, oldest first;
 3. then by key.
 
 #### 8.4 Archiving
 
-Before a branch with unmerged human commits is overwritten (a forced regeneration, or
-a regeneration after its PR was closed), its tip is pushed to
-`<branch_prefix>archive/<g'>/<sha7>` with lease "must not exist", and the PR (if any)
-gets a comment linking it. A consumed branch (§8.3) needs no archive: its content
+Before a branch with others' unmerged commits is overwritten (a forced regeneration,
+a regeneration after its PR was closed) or deleted (an absorbed set), its tip is
+pushed to `<branch_prefix>archive/<s'>/<sha7>` with lease "must not exist", and the PR
+(if any) gets a comment. A consumed branch (§8.3) needs no archive: its content
 reached the base, and the merged PR keeps its commits.
 
 #### 8.5 Two phases
@@ -368,76 +424,98 @@ reached the base, and the merged PR keeps its commits.
 Reconcile runs as **implement** (agent; read-only credentials) and **publish** (no
 agent; write credentials), in separate jobs in CI. Locally, `scripture reconcile`
 runs both in one process. The validator always runs
-([ADR-0010](../docs/plan/decisions/0010-two-phase-reconcile.md)).
+([ADR-0010](../docs/plan/decisions/0010-two-phase-reconcile.md)). Each phase computes
+the change sets itself (§8.1).
 
 - **Implement**
-  1. Observe and `decide` each group. `reconcile` refuses the `print` runner (it
+  1. Observe and `decide` each set. `reconcile` refuses the `print` runner (it
      implements nothing) except with `--dry-run`, and checks the runner once before
-     starting any group.
+     starting any set.
   2. Record `{group, base_sha, started_at}` in the plan's `started` list, and rewrite
-     `plan.json`, **before** the agent runs. Deferred groups are recorded in
-     `deferred` with their reason, and the observed `B` as `base_sha`.
+     `plan.json`, **before** the agent runs. Deferred sets are recorded in `deferred`
+     with their reason, and the observed `B` as `base_sha`.
   3. For each `Regenerate`, create a fresh detached worktree of `B` and run the apply
-     transaction for `P_g` (§7 steps 4–9). `--deadline` bounds every agent invocation
-     and verification command, not just the start of new groups.
+     transaction for `P_s` (§7 steps 4–9). For each `Stack`, compute **`M`**, the
+     branch with the base merged in: the tree of `merge-tree --write-tree B br` with
+     `scripture.lock` replaced by `L_M` = `B`'s lock plus every entry the branch changed
+     relative to the merge base (conflicts are allowed only in the lock). Implement and
+     publish compute `M` with the same function. Commit it as the bot, create the
+     worktree there, and run the transaction for the set's changes that are pending
+     **against `L_M`** (the delta since the PR's branch), so the agent builds on the
+     PR's code. `--deadline` bounds every agent invocation and verification command.
   4. Stage and validate the result (§7 step 10) and commit it as a **tree carrier**.
   5. Scan the report and every blob the carrier adds or changes for the credentials
      the job holds (§8.7).
   6. Any failure in steps 3–5 (an internal error, a staging rejection, a credential)
      replaces the carrier with an empty commit on `B` and an `agent_failed` report
-     carrying only Scripture's own explanation; the loop continues with the next group.
-  7. Emit `plan.json` (`scripture.plan/v1`) with one entry per regenerated group:
-     `{group, base_sha, carrier_commit, report}`. The report holds the outcome,
-     per-entity status, raw summary and notes, verification results, guard violations,
-     cost and turns.
-  8. Emit `bundle.git` containing only the carriers.
+     carrying only Scripture's own explanation; the loop continues with the next set.
+  7. Emit `plan.json` (`scripture.plan/v1`) with one entry per attempted set:
+     `{group, base_sha, carrier, stacked_on?, desired, report}`, where `stacked_on` is
+     the tip a stack built on and `desired` the set's `D_s` as implement computed it.
+     The report holds the outcome, per-entity status, raw summary and notes,
+     verification results, guard violations, cost and turns.
+  8. Emit `bundle.git` containing only the carriers (with their history back to the
+     bases, which are the only prerequisites).
 
   Nothing else in the plan is trusted. Publish loads it leniently: a malformed entry
   is dropped with a warning, and an unusable plan or bundle degrades to "no carriers"
-  (exit 5), so non-agent decisions for every group still execute.
+  (exit 5), so non-agent decisions for every set still execute.
 - **Publish**
-  1. Fetch `B`, `<prefix>sync/*` and the PR state **itself**.
-  2. Re-run `decide` on its own observations, for the groups **it** observed (pending
-     at `B`, or with a `sync/*` branch). Plan entries for other groups are ignored.
-  3. For a `Regenerate` decision, require all of the following:
-     - a plan entry for `g` whose carrier is the tip of the bundle's
-       `refs/scripture/carrier/<g'>`;
+  1. Fetch `B`, `<prefix>sync/*` and the PR state **itself** (before importing the
+     bundle, whose prerequisites must be present).
+  2. Re-run `decide` on its own observations, for the sets **it** computed (pending at
+     `B`, or with a `sync/*` branch). Plan entries for other sets are ignored.
+  3. For a `Stack` or `Regenerate` decision, require all of the following:
+     - a plan entry for `s` whose carrier is the tip of the bundle's
+       `refs/scripture/carrier/<s'>`;
+     - `stacked_on` equal to the tip publish observed for a `Stack`, and absent for a
+       `Regenerate`;
+     - the entry's `desired` equal to publish's own `D_s` (both phases worked on the
+       same change set);
      - `base_sha` on `B`'s first-parent chain;
      - no protected path (including `scripture.toml`) differs between `base_sha` and
        `B`;
-     - `D_g(base_sha) = D_g(B)`.
+     - `D_s(base_sha) = D_s(B)`.
 
-     A plan that fails any of these is *stale*: skipped, safe to retry. Then validate
-     the carrier (§8.6), using `B`'s configuration. An *invalid* carrier is remembered:
-     publish pushes a commit whose tree equals `base_sha`'s, with marker `outcome:
-     "rejected"` and the reason, and opens or updates a `scripture:failed` PR. It is not
-     retried until `D_g` changes or `--retry g`.
-  4. Build its own commit: `git commit-tree <carrier tree> -p <base_sha>`, with the
-     canonical message and marker computed from `D_g` and the report outcome, under
-     the bot identity.
-  5. Push with a lease on the tip **it** observed, running the human check on that SHA
-     first.
-  6. Every other action (close, label, comment, delete, open, refresh) comes from the
-     publisher's own decision and templates. Bodies embed the report's text only in
-     sanitised fences (§8.7).
-  7. A `Regenerate` without a plan entry:
-     - if `started` names the group at the same `B`, implement died mid-group: publish
-       records **failure memory** itself (an empty commit on `B`, marker `outcome:
-       "agent_failed"`, a `scripture:failed` PR explaining it), so the agent isn't paid
-       for again until `D_g` changes or `--retry g`;
+     A plan that fails any of these is *stale*: skipped, safe to retry. A stack whose
+     report says `agent_failed` isn't validated or used at all: publish records failure
+     memory with the tip's tree. Otherwise validate the carrier (§8.6), using `B`'s
+     configuration (and `M`, computed by publish itself, for a stack). An *invalid* carrier is remembered:
+     publish pushes a commit with marker `outcome: "rejected"` and the reason, and
+     opens or updates a `scripture:failed` PR. For a regeneration its tree is
+     `base_sha`'s; for a stack it is the observed tip's (the PR keeps implementing
+     what it already did). It is not retried until `D_s` changes or `--retry s`.
+  4. Build its own commit, with the canonical message and the marker computed from
+     `D_s` and the report outcome, under the bot identity: `git commit-tree <carrier
+     tree> -p <base_sha>` for a regeneration; for a stack, `-p <tip> -p <base_sha>`
+     (just `-p <tip>` when `base_sha` is already in the branch, or for failure memory,
+     whose tree is the tip's).
+  5. Push with a lease on the tip **it** observed. A stack is a fast-forward of the
+     PR's branch; only a regeneration rewrites it.
+  6. Every other action (close, absorb, label, comment, delete, open, refresh) comes
+     from the publisher's own decision and templates. Bodies list the set's spec
+     updates, and embed the report's text only in sanitised fences (§8.7).
+  7. A `Stack` or `Regenerate` without a plan entry:
+     - if `started` names the set at the same `B`, implement died mid-set: publish
+       records **failure memory** itself (marker `outcome: "agent_failed"`, a
+       `scripture:failed` PR explaining it; the tree is `B`'s, or the tip's for a
+       stack), so the agent isn't paid for again until `D_s` changes or `--retry s`;
      - if `deferred` names it, it is reported as deferred;
      - if the plan's `base_sha` is `B` (both phases saw the same base), the phases
        disagreed, typically because the PR changed between the jobs: a warning;
      - otherwise the plan is stale: skipped, picked up next run.
 
-     All of these leave the group untracked for I9.
+     All of these leave the set untracked for I9.
   8. `--retry` reaches publish through the publisher's own input (the workflow-dispatch
      value), never through the plan.
   9. Deletions use `git push --force-with-lease=<ref>:<observed> <remote> :<ref>`, and
-     only on bot-only `sync/*` branches.
-  10. The implement phase exits 0 whenever it wrote a plan. Per-group outcomes travel
-      in the plan. It rewrites `plan.json` before and after every group, so a timeout
-      still publishes finished work and leaves failure memory for the unfinished group.
+     only on `sync/*` branches without others' unarchived commits.
+  10. The implement phase exits 0 whenever it wrote a plan. Per-set outcomes travel in
+      the plan. It rewrites `plan.json` before and after every set, so a timeout still
+      publishes finished work and leaves failure memory for the unfinished set.
+
+`scripture sets` reports, read-only, the same observations and decisions: each set's
+documents, spec updates, PR and merge status.
 
 #### 8.6 Carrier validation
 
@@ -453,7 +531,7 @@ tree `T` against `base_sha`'s tree `T0`:
   variant of the lock path is a spec edit.
 - An outcome of `printed` is rejected (the print runner implements nothing).
 - **Lock predicate.** Let `L0` be the lock in `T0`, `L1` the lock in `T` (which MUST be
-  in canonical bytes), and `D = D_g(base_sha)` with its `P_g`. Then:
+  in canonical bytes), and `D = D_s(base_sha)` with its `P_s`. Then:
   - if `L1`'s bytes equal `L0`'s, the lock is accepted as is;
   - for each actionable (and auto-locked cosmetic) change, `L1[e] ∈ {L0[e], I3(e)}`.
     `I3(e)` for a rename sets the new id **and** deletes `from`; renames are atomic.
@@ -464,7 +542,23 @@ tree `T` against `base_sha`'s tree `T0`:
     deduplicated;
   - every other entry is byte-identical;
   - outcome consistency: `agent_failed` means `L1 = L0`, and `no_changes` means only
-    the lock changed.
+    the lock changed. For a stack, "changed" is measured against the observed tip,
+    ignoring spec files and content identical to `B`'s (it arrived with the merge).
+
+For a stack, `T` contains the PR's earlier work. The structural rules above (spec,
+protected paths, symlinks, `.git`, case collisions) cover the whole tree against `B`,
+which is why branches whose others' commits change spec or protected files aren't
+stacked on (§8.2). What the attempt itself did is measured against `M`, which publish
+computes itself:
+
+- the size cap, and `no_changes` (`T` equals `T_M` outside the lock), use the diff
+  from `T_M`;
+- the lock predicate uses `L_M` in place of `L0`, and the set's changes pending
+  against `L_M` in place of `P_s`: `agent_failed` means `L1 = L_M`, and code hints are
+  checked against `L_M` and the files changed from `T_M`;
+- **others' work survives**: for every path someone else's commits changed on the
+  branch, `T` must not hold the content it had at the merge base (a revert of their
+  change).
 - No protected path (§7.3) changes.
 - No entry is added as, or changed to, a symlink (120000) or gitlink (160000).
 - No path component is `.git`, `..`, or (case-insensitively) a `.git` variant.
@@ -496,17 +590,22 @@ Deferred to v0.2 ([ADR-0009](../docs/plan/decisions/0009-trigger-after-merge-wit
 | Situation | Behaviour |
 |-----------|-----------|
 | Agent edits spec, protected paths or `.git` | Restored after every invocation; copies saved to `reverted/`; violation reported |
-| Agent fails | Local: exit 3, lock untouched. Reconcile: a PR with `outcome=agent_failed` (the carrier holds whatever changed, with the lock untouched), labelled `scripture:failed`. Not retried until `D_g` changes or `--retry g` |
+| Agent fails | Local: exit 3, lock untouched. Reconcile: a PR with `outcome=agent_failed`, labelled `scripture:failed`; a failed stack leaves the PR's content as it was. Not retried until `D_s` changes or `--retry s` |
 | Verification fails after fix attempts | Lock updated; PR labelled `scripture:failed`; exit 4 |
 | Shallow clone | `reconcile` exits 2 (`fetch-depth: 0` required); `status`/`diff` warn and mark changes `previous_unavailable` |
-| Spec has load errors | Affected entities are frozen (never removed). While an id may be hidden, every removal is report-only. Groups whose PR covers a now-blocked id are held |
-| Push rejected / PR creation forbidden | Group fails (exit 5). If the branch was pushed, the next run opens its PR without re-running the agent |
-| Plan entry missing, stale or invalid | Publish skips the group and reports it. The next run converges; I9 flags it if it doesn't |
-| Implement killed mid-group (timeout, lost runner) | The `started` record lets publish leave failure memory (a `scripture:failed` PR); no agent re-run until `D_g` changes or `--retry g` |
+| Spec has load errors | Affected entities are frozen (never removed). While an id may be hidden, every removal is report-only. Sets whose PR covers a now-blocked id are held |
+| Push rejected / PR creation forbidden | The set fails (exit 5). If the branch was pushed, the next run opens its PR without re-running the agent |
+| Plan entry missing, stale or invalid | Publish skips the set and reports it. The next run converges; I9 flags it if it doesn't |
+| Implement killed mid-set (timeout, lost runner) | The `started` record lets publish leave failure memory (a `scripture:failed` PR); no agent re-run until `D_s` changes or `--retry s` |
 | Agent output contains a credential | Discarded in implement; an `agent_failed` PR says so; nothing from it is pushed or uploaded |
-| A bot branch with human commits was squash- or rebase-merged and not deleted | The branch is consumed: deleted when nothing is pending, regenerated otherwise |
-| A PR with human commits was closed unmerged, then the spec changes | Human commits are archived (§8.4), then the group is regenerated |
-| Base moves during a run | Re-fetched before each group; pushes use leases; next run converges |
+| A spec update changes docs still pending in an open PR | Stacked onto that PR: the agent implements only the delta on top of its branch, and merging the PR lands the whole set |
+| A spec update changes docs from two open sets | The sets combine: the older PR absorbs the newer one, which is closed with a pointer |
+| Someone (a person or an agent) commits to a set's branch | Kept; later changes stack on top. Held only if their commits change spec, lock or protected files, or the branch conflicts with the base outside the lock. A carrier that reverts their changes is rejected |
+| A PR conflicts with the base only in `scripture.lock` (a sibling set merged first) | MergeBase: Scripture merges the base in and resolves the lock, without an agent |
+| A stack fails (agent, staging, credential) | The PR keeps its content; failure memory records the attempt |
+| A set's branch was squash- or rebase-merged and not deleted | The branch is consumed: deleted when nothing is pending, a new set otherwise |
+| A PR with others' commits was closed unmerged, then the spec changes | Others' commits are archived (§8.4), then the set is regenerated |
+| Base moves during a run | Re-fetched before each set; pushes use leases; next run converges |
 | Agent makes no code changes | Lock-only commit (`outcome=no_changes`); the PR says no code changes were necessary |
 
 ## Acceptance criteria

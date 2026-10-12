@@ -65,7 +65,7 @@ load → lock → pending → select (ids, blocked, cosmetic, guard) → preflig
 **`reconcile`** (CI), two phases ([ADR-0010](decisions/0010-two-phase-reconcile.md)):
 
 ```
-implement (read-only creds): fetch → per group: observe → decide → [worktree from base → apply transaction → carrier] → plan.json + bundle
+implement (read-only creds): fetch → change sets → per set: observe → decide → [worktree from base (+ PR branch merged in, for a stack) → apply transaction → carrier] → plan.json + bundle
 publish (write creds):       fresh clone → observe → decide (again) → validate carrier tree → commit-tree → push --force-with-lease → forge writes
 ```
 
@@ -81,7 +81,7 @@ thread (notify, 150 ms debounce) → `Arc<Snapshot>` → UI thread.
 context. Messages say what failed, where (file:line when known), and what to do next.
 
 **Exit codes** are specified once, in [`scripture/cli`](../../scripture/cli/README.md#exit-codes).
-`reconcile` exits with the numerically highest failure code across groups.
+`reconcile` exits with the numerically highest failure code across change sets.
 
 **Output.** Results go to stdout. Progress and logs go to stderr. Inspection commands
 support `--format json`, with a versioned schema (`"schema": "scripture.<cmd>/v1"`).
