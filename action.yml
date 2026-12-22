@@ -91,6 +91,7 @@ runs:
       shell: bash
       env:
         VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
@@ -106,7 +107,7 @@ runs:
         curl -fsSLO "$base/$archive"
         curl -fsSLO "$base/SHA256SUMS"
         grep " $archive\$" SHA256SUMS | sha256sum -c -
-        if command -v gh >/dev/null; then gh attestation verify "$archive" --repo sghmk12/scripture || echo "::warning::attestation verification failed or unavailable"; fi
+        gh attestation verify "$archive" --repo sghmk12/scripture
         mkdir -p scripture-bin && tar -xzf "$archive" -C scripture-bin --strip-components=1
 
     - name: Add scripture to PATH
@@ -120,7 +121,12 @@ runs:
         CLAUDE_VERSION: ${{ inputs.claude-version }}
       run: |
         set -euo pipefail
-        if ! command -v claude >/dev/null; then npm install -g --ignore-scripts "@anthropic-ai/claude-code@${CLAUDE_VERSION}"; fi
+        if ! command -v claude >/dev/null; then 
+          # --ignore-scripts keeps dependencies from running code; the package's own
+          # postinstall is what puts the native binary in place, so run just that.
+          npm install -g --ignore-scripts "@anthropic-ai/claude-code@${CLAUDE_VERSION}"
+          node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+        fi
         claude --version
 
     - name: Download the plan

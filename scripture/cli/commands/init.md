@@ -31,7 +31,7 @@ scripture init [--dir <path>] [--github [--mode secure|eval]] [--force]
    `scripture.yml`: the two-job version with `--mode secure` (default), or the
    single-job version with `--mode eval`
    ([08 §2](../../../docs/plan/08-github-integration.md)). Paths are adjusted to `--dir`,
-   and the Scripture action is pinned to this binary's release tag. Existing files are never overwritten. Print the
+   and the Scripture action is pinned to this binary's release tag (source builds use `main`). Existing files are never overwritten. Print the
    recommended CODEOWNERS lines (T11) instead of writing CODEOWNERS.
 5. Print next steps: the onboarding baseline, the local loop, and the CI guide.
 

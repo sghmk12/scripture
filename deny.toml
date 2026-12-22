@@ -9,6 +9,11 @@ ignore = [
   # client-side decorations (winit → sctk-adwaita → ab_glyph) and parses the
   # system's own title-bar font. Revisit when winit drops it.
   { id = "RUSTSEC-2026-0192", reason = "transitive via winit Wayland decorations; parses trusted system fonts only" },
+  # The zvariant family reaches us only through AccessKit's Linux accessibility bridge
+  # (eframe → accesskit_unix → atspi). No maintained replacement yet; revisit on egui upgrades.
+  { id = "RUSTSEC-2026-0370", reason = "transitive via AccessKit on Linux; unmaintained, no known vulnerability" },
+  { id = "RUSTSEC-2026-0371", reason = "transitive via AccessKit on Linux; unmaintained, no known vulnerability" },
+  { id = "RUSTSEC-2026-0372", reason = "transitive via AccessKit on Linux; unmaintained, no known vulnerability" },
 ]
 
 [licenses]

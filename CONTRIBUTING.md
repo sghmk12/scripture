@@ -34,11 +34,18 @@ match it (`scripture ls`, or search `scripture/` for the path).
 1. Behaviour changes start in the spec (see [GOVERNANCE.md](GOVERNANCE.md)): update
    the entity first.
 2. Implement. Keep `scripture-core` free of network, agent and UI code.
-3. Add tests next to the code. Golden tests use `insta`. Review snapshot changes
-   deliberately (`cargo insta review`).
+3. Add tests next to the code. The desktop UI has image snapshots
+   (`crates/scripture-desktop/tests/snapshots`); review changes to them deliberately.
 4. Run the checks the PR template lists, then `cargo run -p scripture-cli -- lock <ids>`
    for the entities you implemented.
 5. Open the PR. CI must be green, and the maintainer reviews it.
+
+## Working in a fork
+
+Everything in CI is free and needs no secrets, so it runs as-is on your fork and PR.
+Tests use fake agents. To try a real one, install Claude Code and run
+`scripts/e2e-agent.sh` with your own account; it makes up to four agent runs, capped
+at $2 each. It is never run automatically.
 
 ## Style
 

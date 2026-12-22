@@ -4,8 +4,8 @@
 
 | # | Risk | L | I | Mitigation |
 |---|------|---|---|------------|
-| R1 | **Spec granularity mismatch.** Specs are too vague (agents guess) or too detailed (prose code). | H | H | Kind templates; required sections; the [writing specs](../guide/writing-specs.md) guide with per-kind examples; `examples/`; feedback from the nightly agent run |
-| R2 | **Agent output quality varies.** | H | M | Diff-centric prompts; verification + fix loop; impact hints; pluggable runners; nightly quality tracking (verify pass rate, cost); human review |
+| R1 | **Spec granularity mismatch.** Specs are too vague (agents guess) or too detailed (prose code). | H | H | Kind templates; required sections; the [writing specs](../guide/writing-specs.md) guide with per-kind examples; `examples/`; feedback from manual agent runs |
+| R2 | **Agent output quality varies.** | H | M | Diff-centric prompts; verification + fix loop; impact hints; pluggable runners; manual quality runs (`scripts/e2e-agent.sh`); human review |
 | R3 | **Cost surprises.** | M | M | Per-invocation and per-run budgets, deadline, large-change guard, failure/rejection memory, cosmetic auto-lock. Cost is shown in every PR and step summary |
 | R4 | **CI setup friction** (two jobs, App, environments). | H | M | `init --github` writes the templates; an evaluation-mode single job; a step-by-step [CI guide](../guide/ci-setup.md); a timed onboarding dry-run in the M4 exit |
 | R5 | **`GITHUB_TOKEN` PRs don't trigger CI.** | H | M | Guide and runtime warning; App recipe |

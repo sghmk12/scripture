@@ -13,4 +13,4 @@ scripture apply                          # let an agent implement it
 python -m unittest -q                    # verification
 ```
 
-`changes/` holds pre-written spec diffs used by the nightly real-agent run.
+`changes/` holds pre-written spec diffs used by the manual real-agent run (`scripts/e2e-agent.sh`).

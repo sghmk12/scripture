@@ -16,7 +16,7 @@ version = 1
 "cli/commands/check" = { digest = "e9c88cb3d27ac483be5c2793b2843697c5c120a5", path = "cli/commands/check.md" }
 "cli/commands/diff" = { digest = "46d145c5d9c9273371bf012937bf257961892886", path = "cli/commands/diff.md" }
 "cli/commands/gui" = { digest = "0e969ee53d17503ae65296f0cb60c1a15f376e4a", path = "cli/commands/gui.md" }
-"cli/commands/init" = { digest = "e3cd58fbeadf5d769522b57d75fc22e0b2cbeed3", path = "cli/commands/init.md" }
+"cli/commands/init" = { digest = "5d984fe7bfdb856544f768c783cb33ac95908c6c", path = "cli/commands/init.md" }
 "cli/commands/inspect" = { digest = "cb72310580bbe1a154bbbc04bb1a53a7a70d690e", path = "cli/commands/inspect.md" }
 "cli/commands/lock" = { digest = "786b8c17e6f35e1cab6fdab3f294664118194b72", path = "cli/commands/lock.md" }
 "cli/commands/new" = { digest = "714d4df49778c743119d8fe5399bf1727a6e23b7", path = "cli/commands/new.md" }
@@ -64,7 +64,7 @@ version = 1
 "desktop/ux" = { digest = "6df71af7560c13166a0b2f6351fc0306dd51a030", path = "desktop/ux.md" }
 "desktop/watcher" = { digest = "a80d141685341df45e491c12eac51ffa8fc20b07", path = "desktop/watcher.md" }
 
-"examples" = { digest = "2462129aedebf6abadb82f8b3ce3dc1f7dfad760", path = "examples.md" }
+"examples" = { digest = "dd239ddf6278de454fed4e1f29275aba5d4aaa7f", path = "examples.md" }
 "root" = { digest = "6d649cb6905b5755ef0c330bf6f675699b890d59", path = "README.md" }
 "spec-format" = { digest = "580aea48793206e1894318ef5d45614072c8259d", path = "spec-format.md" }
 "sync-model" = { digest = "1ca5e6626b68e3a0e1785831b786c0f2d84ea08a", path = "sync-model.md" }
