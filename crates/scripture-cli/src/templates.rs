@@ -31,9 +31,12 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-/// The action reference written into workflows: the exact release tag of this binary.
+/// The action reference written into workflows: the release tag for released binaries
+/// (set by release.yml at build time), else `main`, since a source build has no tag.
 pub fn action_ref() -> String {
-    format!("v{}", scripture_core::VERSION)
+    option_env!("SCRIPTURE_RELEASE_TAG")
+        .unwrap_or("main")
+        .to_string()
 }
 
 #[cfg(test)]

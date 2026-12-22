@@ -59,7 +59,9 @@ Setup:
 5. Avoid restoring Actions caches in other privileged workflows on `main`
    ([why](../plan/09-security.md)).
 
-Bump `sghmk12/scripture@vX.Y.Z` in the workflows together with `requires` in
+Until the first release, `init` writes `sghmk12/scripture@main`. Replace `main` with a
+commit SHA you have reviewed: the action runs with your secrets. After a release, bump
+`sghmk12/scripture@vX.Y.Z` in the workflows together with `requires` in
 `scripture.toml`.
 
 ## What happens

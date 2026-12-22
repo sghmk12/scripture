@@ -30,7 +30,7 @@ out. The CLI warns that in this mode the agent can reach a write token.
 
 `scripture init --github` writes these files. Third-party actions are pinned by SHA,
 and the Scripture action is pinned to the **exact release tag** of the binary that ran
-`init` (e.g. `sghmk12/scripture@v0.1.0`). Bump it together with `requires` in
+`init` (e.g. `sghmk12/scripture@v0.1.0`; `@main` for source builds). Bump it together with `requires` in
 `scripture.toml`. The canonical copies are in `crates/scripture-cli/src/templates/workflows/`.
 The excerpt below is illustrative:
 

@@ -6,7 +6,7 @@ code: [examples/**]
 # Examples
 
 `examples/`: small, realistic sample repositories with Scripture sidecars. The
-integration tests, the guides and the nightly real-agent run all use them.
+integration tests, the guides and the manual real-agent run all use them.
 
 ## Purpose
 
@@ -19,7 +19,7 @@ a known codebase whose expected changes are known.
   a `class`, an `interface` and its implementation, a `utility`, and `data`. Locked at
   baseline.
 - `examples/todo-service/changes/*.patch`: pre-written spec diffs (add a field, change
-  a method contract, deprecate a utility, remove an entity). The nightly agent run
+  a method contract, deprecate a utility, remove an entity). The manual agent run
   applies each one and checks verification.
 
 ## Acceptance criteria

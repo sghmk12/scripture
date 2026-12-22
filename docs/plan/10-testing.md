@@ -3,30 +3,31 @@
 The deterministic core carries most of the risk and gets most of the tests. Agents are
 simulated by **fake agents**, scripts driven by the `command` runner. That way the full
 apply/reconcile/publish pipeline runs without a model or network. The prompt itself,
-the real product, is measured by a budget-capped nightly run against real Claude Code.
+the real product, is measured by running `scripts/e2e-agent.sh` by hand with your own
+Claude Code account; CI never spends money.
 
 ## 1. Layers
 
 | Layer | Where | What | Tooling |
 |-------|-------|------|---------|
-| Unit | `scripture-core/src/**` | Every spec-format and sync-model rule (tests reference the section number) | `cargo test`, `insta` |
-| Golden | `scripture-core/tests/golden.rs` | Prompts and diffs for fixtures, byte-exact (I7) | `insta` |
+| Unit | `scripture-core/src/**` | Every spec-format and sync-model rule (tests reference the section number) | `cargo test` |
 | Property | `scripture-core/tests/props.rs` | Lock round-trip and canonical idempotence; `pending(S, lock_all(S)) = ∅`; pending ignores lock line order; status is invariant under file enumeration order | `proptest` |
 | Doc contract | `scripture-core/tests/contracts.rs` | The `scripture.toml` block in [spec format §7.1](../../scripture/spec-format.md) parses; the dogfood workspace has no `check` errors | |
 | CLI integration | `scripture-cli/tests/*.rs` | Real git repos in temp dirs; every command's exit codes and JSON; `apply` with fake agents (see §2) | `assert_cmd`, `tempfile` |
-| Sidecar (I8) | `scripture-cli/tests/sidecar.rs` | Runs every non-agent command in a temp repo and diffs the tree: writes only under `scripture/` and the run directory | |
+| Sidecar (I8) | `scripture-cli/tests/cli.rs` | `init` writes only under `scripture/` (`init_is_a_sidecar`) | |
 | Reconcile | `scripture-cli/tests/reconcile.rs` | A bare repo as `origin`; `FakeForge` (JSON state behind the `Forge` trait, enabled in debug builds by `SCRIPTURE_FORGE=fake:<file>`); the scenarios in §3 | |
 | Decision | `scripture-cli/src/reconcile/decide.rs` | Table tests for every branch of sync model §8.3 | |
-| Publish validator | `scripture-cli/tests/publish.rs` | **Malicious plans:** fake base, foreign lease, extra branches, arbitrary labels and comments, forged markers, credentials in text. **Malicious bundles:** spec edits, non-canonical or tampered lock, foreign code hints, protected paths, symlinks, gitlinks, `.git` components, oversized | |
-| Forge HTTP | `scripture-cli/tests/github_http.rs` | A std `TcpListener` mock server: pagination, label creation on 422, `Retry-After`, no blind retry of POST, GHES base derivation | |
+| Publish validator | `scripture-cli/tests/reconcile.rs` | Hostile plans and carriers: spec edits, case-variant lock, `printed` outcome, unobserved sets, reverted work of others, leaked credentials. Not covered yet: symlinks, gitlinks, oversized diffs | |
+| Forge HTTP | `scripture-cli/src/forge/github.rs` | A std `TcpListener` mock server: pagination, label creation on 422, `Retry-After`, no blind retry of POST, GHES base derivation | |
 | Desktop logic | `scripture-desktop/src/**` | Navigator, tree, link hooks, slug injection, layout determinism, quick-open scoring | `cargo test` |
 | Desktop UI | `scripture-desktop/tests/ui.rs` | Each link class, back/forward, quick open, reload on file change, rendered headless | `egui_kittest` |
 | Perf | `*/tests/perf.rs` (ignored) | Budgets in [03](03-architecture.md#performance-budgets) at 3× | release-mode CI job |
-| Real agent (nightly) | `.github/workflows/nightly-agent.yml` | `examples/` scenarios with Claude Code; records verify pass rate, turns and cost; budget-capped at $5 per night; skipped when the secret is absent | |
+| Action | `action` job in `ci.yml` | The composite action end to end as a dry run: source build, Claude Code install, real GitHub reads; no key, no writes | |
+| Real agent (manual) | `scripts/e2e-agent.sh` | `examples/` scenarios with Claude Code; at most $2 per scenario, on your own account | |
 
 ## 2. Fake agents
 
-Shell scripts under `crates/scripture-cli/tests/agents/`:
+Shell scripts, mostly inline in the test files. The behaviours to simulate:
 
 | Agent | Behaviour |
 |-------|-----------|

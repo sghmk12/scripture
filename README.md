@@ -1,5 +1,9 @@
 # Scripture
 
+> **Proof of concept.** The design is complete and tested against fake agents and a fake
+> GitHub, but it hasn't been proven with a real agent end to end, and nothing is
+> released yet. Try it, fork it, break it; don't rely on it for production work.
+
 **Specification-first engineering.** Write object-oriented Markdown specs of your
 systems. Scripture turns every committed change to them into a reviewed implementation
 pull request, written by a coding agent.
@@ -112,9 +116,9 @@ are in [`docs/plan`](docs/plan/README.md).
 
 ## Status
 
-**v0.1 (pre-release).** The local loop (`init` → `check` → `status` → `apply`), the
+**Proof of concept (v0.1, unreleased).** The local loop (`init` → `check` → `status` → `apply`), the
 desktop viewer, and the two-phase CI reconcile are implemented and tested against
-fake agents and a fake forge. Real-world CI runs are being hardened. See
+fake agents and a fake forge. No real agent run is part of CI. See
 [milestones](docs/plan/12-milestones.md) and
 `scripture ls --status draft` (yes, we track our own work in our spec).
 
